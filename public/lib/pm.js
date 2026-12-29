@@ -58,7 +58,3 @@ export function schedule(plan, sundays = false) {
   const days = Math.round((toDate(end) - base) / 864e5) + 1;
   return { rows, start: fromDate(base), end, days };
 }
-
-export function payments(plan, total) {
-  return plan.pays.map(p => ({ ...p, amount: Math.round(total * p.pct / 100) }));
-}

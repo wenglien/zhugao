@@ -1,5 +1,6 @@
 import { DxfWriter, parseDxf, decodeDxf, wallsFromSegs } from './lib/dxf.js';
-import { defaultPlan, schedule, payments, fromDate, toDate } from './lib/pm.js';
+import { defaultPlan, schedule, fromDate, toDate } from './lib/pm.js';
+import { KEEP, snapshot, steps, phaseOf, impact, billing, seal, digest } from './lib/deal.js';
 import { openStore, syncPlan } from './lib/store.js';
 /* ============ helpers ============ */
 const $ = (s, r = document) => r.querySelector(s);
@@ -226,7 +227,7 @@ function flat(pj, tag) {
 }
 let hist = [], fut = [];
 let sel = null, tool = 'select', mode = 'plan', tab = 'plan';
-const L = { dims: true, furn: true, mep: true, pipes: true, notes: true, grid: true, comments: true, lux: false, ceil: false, auto: false, circ: true, tiles: false, mepKinds: null };
+const L = { dims: true, furn: true, mep: true, pipes: true, notes: true, grid: true, comments: true, lux: false, ceil: false, auto: false, circ: true, tiles: false, rev: false, mepKinds: null };
 const opt = { fx: 'down', wallT: 120, door: 900, win: 1500, furn: 'sofa', mep: 'outlet', pipe: 'cold', pen: '#BC3A3A', penW: 3, textStyle: 'plain', textSize: 170 };
 // DB is the on-device database, PROJS its list of projects in memory. localStorage keeps only the project being edited, as a fast copy that survives closing the page mid-save
 let DB = null, PROJS = [], imgSaved = new Set(), lastSaved = '', lastAt = 0, twin = null, saveBad = false;
@@ -294,7 +295,7 @@ function syncMats() {
   for (const u of P.mats || []) { const e = { name: u.code ? `${u.code} ${u.name}` : u.name, c: u.c || '#cccccc', img: u.img, s: (u.w || 600) / 1000, r: .6, custom: u.id }; MATS['u_' + u.id] = e; FLOORS['u_' + u.id] = e; FIN['u_' + u.id] = e; }
 }
 function changed(opts = {}) {
-  syncMats(); updFloorsChk(); draw(); dirty3d = true; save(); updUndo(); if (cloud.pid && !opts.remote) scheduleFlush();
+  syncMats(); updFloorsChk(); updDeal(); draw(); dirty3d = true; save(); updUndo(); if (cloud.pid && !opts.remote) scheduleFlush();
   msel = msel.filter(h => (S[h.type] || []).some(o => o.id === h.id)); if (msel.length < 2) msel = [];
   if (!opts.keepInsp) renderInspector(); updLocks();
   $('#projName').textContent = P.name; $('#projCode').textContent = P.code;
@@ -409,6 +410,7 @@ function render(W, H, exporting) {
   drawRoomLabels(px);
   if (L.mep && L.circ) drawCirc(px);
   if (L.mep) drawMep(px);
+  if (L.rev && !exporting && P.deal) drawRev(px, dealDiff().rows, S.id);
   if (L.dims) { drawDims(px); drawOverall(px); if (L.auto) drawAutoDims(px); (S.sections || []).forEach(q => drawSectionMark(q, px, sel?.id === q.id ? COL.sel : '#23241F')); }
   if (L.notes) { drawMarks(px); drawTexts(px); }
   if (!exporting) { if (L.comments) drawComments(px); drawSel(px); drawPeers(px); drawDraft(px); }
@@ -2541,31 +2543,317 @@ function sectionPages(sh, paper, startInfo) {
   }));
 }
 
+/* ============ contract and change orders ============ */
+// Once the contract is locked, every later edit is priced against the last signed drawings, and becomes binding only when the client signs a change order.
+// P.deal: { date, client, sheets, calc, total, end, base: { prices, feePct, tax, sheets }, cos: [signed change orders], draft: { note, adj, days } }
+let dealCache = null, dealT = null; const coOk = new Map();
+const nts = n => (n < 0 ? '−' : n > 0 ? '+' : '') + 'NT$ ' + Math.abs(Math.round(n)).toLocaleString('en-US');
+const rnd = n => Math.sign(n) * Math.round(Math.abs(n));
+const dealTotal = () => P.deal ? P.deal.total + P.deal.cos.reduce((a, c) => a + c.net, 0) : null;
+const coNo = () => 'CO-' + String((P.deal?.cos.length || 0) + 1).padStart(2, '0');
+function priced(sh, prices) {
+  const keep = P.prices; P.prices = prices;
+  try { return withSheet(sh, () => { const e = estimate(); return { sub: e.sub, lines: new Map(e.lines.map(l => [l.key, { key: l.key, name: l.name, unit: l.unit, qty: l.off ? 0 : l.qty, amt: e.val(l) }])) }; }); } finally { P.prices = keep; }
+}
+function lineDiff(a, b) {
+  const out = []; for (const k of new Set([...a.lines.keys(), ...b.lines.keys()])) { const p = a.lines.get(k), q = b.lines.get(k), amt = (q?.amt || 0) - (p?.amt || 0), dq = Math.round(((q?.qty || 0) - (p?.qty || 0)) * 100) / 100; if (amt || dq) out.push({ key: k, name: (q || p).name, unit: (q || p).unit, dq, amt }); }
+  return out;
+}
+const ROW_COL = { items: 'items', mep: 'mep', rooms: 'rooms', walls: 'walls', openings: 'openings' };
+function placeOf(st, sh) {
+  const at = (x, y) => sh.rooms.find(r => inRoom(r, x, y))?.name, o = st.o;
+  if (st.col === 'items' || st.col === 'mep') return at(o.x, o.y) || '';
+  if (st.col === 'rooms') return o.name;
+  const w = st.col === 'walls' ? o : st.col === 'openings' ? sh.walls.find(v => v.id === o.wallId) : null; if (!w) return '';
+  const L0 = Math.hypot(w.x2 - w.x1, w.y2 - w.y1) || 1, ux = (w.x2 - w.x1) / L0, uy = (w.y2 - w.y1) / L0, p = st.col === 'openings' ? o.pos : L0 / 2, x = w.x1 + ux * p, y = w.y1 + uy * p;
+  return [...new Set([at(x - uy * 300, y + ux * 300), at(x + uy * 300, y - ux * 300)].filter(Boolean))].join('／');
+}
+function stepText(st) {
+  if (st.col === 'layout') {
+    const r = st.rooms.map(({ old, o }) => !old ? `新增${o.name} ${roomArea(o).toFixed(1)} m²` : !o ? `取消${old.name}` : `${o.name} ${roomArea(old).toFixed(1)} → ${roomArea(o).toFixed(1)} m²`), w = st.walls, n = (f, t) => { const c = w.filter(f).length; return c ? [`${t}牆面 ${c} 道`] : []; };
+    return ['隔間與空間尺寸', [...r, ...n(x => !x.old, '新增'), ...n(x => !x.o, '拆除'), ...n(x => x.old && x.o, '調整')].join('，')];
+  }
+  if (st.col === 'pipes') return ['管線', '管線路徑調整']; if (st.col === 'estOff') return ['估價項目', '列入或不列入估價的項目有調整'];
+  if (st.col === 'extras') return [st.o.name || '自訂工項', st.kind === 'chg' ? '數量或單價調整' : ''];
+  const label = labelBase(ROW_COL[st.col], st.o); if (st.kind !== 'chg') return [label, ''];
+  const o = st.o, p = st.old, d = chgDetail({ o, old: p }).split('，').filter(x => x !== '屬性調整'), dist = o.x != null && st.col !== 'rooms' ? Math.hypot(o.x - p.x, o.y - p.y) : 0;
+  if (dist) d[d.indexOf('位置調整')] = `位置移動 ${fmt(dist)} mm`;
+  if (st.col === 'rooms') { const a = ceilOf(p), b = ceilOf(o); if (JSON.stringify(a) !== JSON.stringify(b)) d.push(a.type !== b.type ? `天花 ${CEIL_T[a.type]} → ${CEIL_T[b.type]}` : a.h !== b.h ? `天花高 ${fmt(a.h)} → ${fmt(b.h)}` : '天花造型調整'); if (JSON.stringify(o.tile) !== JSON.stringify(p.tile)) d.push('地坪分割調整'); }
+  if (st.col === 'walls') for (const s of ['a', 'b']) { const a = finOf(p, s).k, b = finOf(o, s).k; if (a !== b) d.push(`飾面 ${FIN[a]?.name || a} → ${FIN[b]?.name || b}`); }
+  if (st.col === 'items' && o.cab && JSON.stringify(o.cab) !== JSON.stringify(p.cab)) d.push('櫃內配置調整');
+  if (st.col === 'mep' && (o.fx || 'down') !== (p.fx || 'down')) d.push(`燈具 ${fxOf(p).name} → ${fxOf(o).name}`);
+  return [label, d.join('，') || '設定調整'];
+}
+// only changes to the thing itself count as work on site; renaming or a new note does not
+const bare = o => { const r = { ...o }; delete r.name; delete r.code; delete r.note; return JSON.stringify(r); }, physical = st => st.kind !== 'chg' || !st.old || bare(st.old) !== bare(st.o);
+function boxesOf(st, a, b) {
+  const pad = (x0, y0, x1, y1) => [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)], room = r => pad(...(r.pts ? [Math.min(...r.pts.map(q => q[0])), Math.min(...r.pts.map(q => q[1])), Math.max(...r.pts.map(q => q[0])), Math.max(...r.pts.map(q => q[1]))] : [r.x, r.y, r.x + r.w, r.y + r.h]));
+  const wall = w => pad(w.x1 - w.t / 2, w.y1 - w.t / 2, w.x2 + w.t / 2, w.y2 + w.t / 2).map(Math.round);
+  const box = (o, sh) => { if (!o) return null; if (st.col === 'items') { const q = aabb(o, 'items'); return [q.x0, q.y0, q.x1, q.y1]; } if (st.col === 'mep') return [o.x - 180, o.y - 180, o.x + 180, o.y + 180]; if (st.col === 'rooms') return room(o); if (st.col === 'walls') return wall(o);
+    if (st.col === 'openings') { const w = sh.walls.find(v => v.id === o.wallId); if (!w) return null; const L0 = Math.hypot(w.x2 - w.x1, w.y2 - w.y1) || 1, x = w.x1 + (w.x2 - w.x1) / L0 * o.pos, y = w.y1 + (w.y2 - w.y1) / L0 * o.pos; return [x - o.w / 2, y - o.w / 2, x + o.w / 2, y + o.w / 2]; } return null; };
+  if (st.col === 'layout') return st.rooms.length ? st.rooms.map(r => room(r.o || r.old)) : st.walls.map(w => wall(w.o || w.old));
+  return [box(st.kind === 'rem' ? null : st.o, b), st.kind === 'add' ? null : box(st.old, a)].filter(Boolean).filter((v, i, l) => !i || v.join() !== l[0].join()).map(v => v.map(Math.round));
+}
+// every change since the last signed drawings, each with its own price; the amounts add up to the exact difference between the two estimates
+function dealDiff() {
+  if (dealCache) return dealCache; const d = P.deal; if (!d) return null;
+  const B = d.base, mix = { ...(P.prices || {}), ...B.prices }, rows = [], touched = new Set(), stats = [{}, {}], cur = P.prices || {}, priceParts = new Map(); let sub0 = 0, sub1 = 0;
+  const addStats = (o, s) => { for (const k in s) o[k] = (o[k] || 0) + s[k]; };
+  for (const id of d.sheets) {
+    const a = B.sheets.find(s => s.id === id), live = P.sheets.find(s => s.id === id); if (!a) continue;
+    const b = snapshot(live || { id, no: a.no, title: a.title }), work = { ...blankSheet(a.no, a.title), ...clone(a) }; let prev = priced(work, mix); sub0 += prev.sub;
+    addStats(stats[0], pmStats({ ...blankSheet(a.no, a.title), ...a })); addStats(stats[1], pmStats({ ...blankSheet(a.no, a.title), ...b }));
+    for (const st of steps(a, b)) {
+      st.apply(work); const now = priced(work, mix), parts = lineDiff(prev, now), [label, detail] = stepText(st), ph = new Set();
+      if (physical(st)) { if (st.col === 'mep') ph.add(st.o.kind === 'ac' ? 'ac' : 'mep'); if (st.col === 'layout' || st.col === 'openings') ph.add('wood'); if (st.col === 'items' && CAB_KINDS.includes(st.o.kind)) ph.add('cab'); }
+      for (const p of parts) if (p.amt) { const k = phaseOf(p.key); if (k && k !== 'clean') ph.add(k); }
+      if (st.col === 'rooms' && JSON.stringify(st.o.ceil) !== JSON.stringify(st.old.ceil)) ph.add('wood');
+      ph.forEach(k => touched.add(k));
+      rows.push({ key: st.key, sid: id, sheet: a.no, kind: st.kind, col: st.col, label, detail, room: placeOf(st, st.kind === 'rem' ? a : b), amt: now.sub - prev.sub, parts: parts.map(({ name, unit, dq, amt }) => ({ name, unit, dq, amt })), phases: [...ph], box: boxesOf(st, a, b), revert: live ? () => st.revert(live) : null }); prev = now;
+    }
+    const end = priced(work, cur); lineDiff(prev, end).forEach(p => { const q = priceParts.get(p.key); if (q) q.amt += p.amt; else priceParts.set(p.key, { ...p }); }); sub1 += end.sub;
+  }
+  const pp = [...priceParts.values()].filter(p => p.amt); if (pp.length) rows.push({ key: 'prices', kind: 'chg', col: 'prices', label: '單價調整', detail: pp.map(p => p.name).join('、'), room: '', amt: pp.reduce((a, p) => a + p.amt, 0), parts: pp.map(({ name, unit, amt }) => ({ name, unit, dq: 0, amt })), phases: [], box: [], revert: () => { P.prices = { ...P.prices, ...B.prices }; } });
+  const dr = d.draft || {}, adj = (dr.adj || []).reduce((a, x) => a + (+x.amt || 0), 0), sub = sub1 - sub0 + adj, fee = rnd(sub * B.feePct / 100), tax = B.tax === false ? 0 : rnd((sub + fee) * .05);
+  const imp = P.pm ? impact(P.pm, stats[0], stats[1], touched, dr.days || {}, coNo(), uid) : null;
+  return (dealCache = { rows, adj, sub, fee, tax, net: sub + fee + tax, imp, touched, any: rows.length > 0 || adj !== 0 });
+}
+function updDeal() {
+  dealCache = null; clearTimeout(dealT); const b = $('#dealChip'); if (!P.deal) { b.hidden = true; $('#revLyr').hidden = true; L.rev = false; return; } $('#revLyr').hidden = false;
+  dealT = setTimeout(() => { const d = dealDiff(); if (!d) return; b.hidden = !d.any; b.classList.toggle('neg', d.net < 0); b.innerHTML = `<span>未簽認變更</span><b>${nts(d.net) || 'NT$ 0'}</b>${d.imp?.days ? `<em>${d.imp.days > 0 ? '+' : '−'}${Math.abs(d.imp.days)} 天</em>` : ''}`; if (L.rev) draw(); }, 120);
+}
+/* revision clouds: the usual way to mark what changed on a drawing */
+const REV = '#C0392B';
+function cloud2(x0, y0, x1, y1, px) {
+  const r = 7 * px, m = 8 * px; x0 -= m; y0 -= m; x1 += m; y1 += m; C.beginPath();
+  for (const [ax, ay, bx, by] of [[x0, y0, x1, y0], [x1, y0, x1, y1], [x1, y1, x0, y1], [x0, y1, x0, y0]]) {
+    const len = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.round(len / (2 * r))), dx = (bx - ax) / n, dy = (by - ay) / n, an = Math.atan2(dy, dx), k = Math.hypot(dx, dy) / 2;
+    for (let i = 0; i < n; i++) C.arc(ax + dx * (i + .5), ay + dy * (i + .5), k, an + Math.PI, an + Math.PI * 2);
+  }
+  C.stroke();
+}
+function drawRev(px, rows, sid) {
+  C.save(); C.lineJoin = 'round'; const used = [];
+  rows.forEach((r, i) => {
+    if (r.sid !== sid || !r.box?.length) return; C.strokeStyle = REV; C.lineWidth = 1.5 * px;
+    r.box.forEach((b, j) => { if (r.kind === 'rem' || j) { C.setLineDash([6 * px, 4 * px]); C.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]); C.setLineDash([]); if (r.kind === 'rem') { line(b[0], b[1], b[2], b[3]); line(b[2], b[1], b[0], b[3]); } } if (!j) cloud2(...b, px); });
+    // numbered triangle, nudged along when several land on the same corner
+    const b = r.box[0]; let x = b[2] + 10 * px, y = b[1] - 10 * px; while (used.some(u => Math.abs(u[0] - x) < 17 * px && Math.abs(u[1] - y) < 15 * px)) x += 18 * px; used.push([x, y]);
+    const s = 10 * px; C.beginPath(); C.moveTo(x, y - s * 1.15); C.lineTo(x + s, y + s * .6); C.lineTo(x - s, y + s * .6); C.closePath(); C.fillStyle = '#fff'; C.fill(); C.stroke(); txt(String(i + 1), x, y + px, 9 * px, { weight: 700, color: REV });
+  });
+  C.restore();
+}
+/* the section at the top of the project management page */
+const kindTag = r => `<span class="badge ${r.kind === 'add' ? 'new' : r.kind === 'chg' ? 'chg' : ''}">${{ add: '新增', chg: '變更', rem: '取消' }[r.kind]}</span>`;
+const amtHtml = n => `<b class="amt ${n < 0 ? 'neg' : n > 0 ? 'pos' : ''}">${n ? nts(n) : '不影響金額'}</b>`;
+function dealRow(r, i, ro) {
+  const doneP = P.pm ? r.phases.filter(k => P.pm.tasks.some(t => t.key === k && t.done && !t.co)).map(k => P.pm.tasks.find(t => t.key === k).name) : [];
+  return `<div class="co-row"><i class="co-n">${i + 1}</i><div class="co-t"><div>${kindTag(r)}<b>${esc(r.label)}</b>${r.room && r.room !== r.label ? `<span class="crumb">${esc(r.room)}</span>` : ''}</div>${r.detail ? `<small>${esc(r.detail)}</small>` : ''}${doneP.length ? `<em class="co-warn">${esc(doneP.join('、'))}已完工，需要拆改</em>` : ''}
+    ${r.parts.length > 1 || (r.parts.length === 1 && r.parts[0].dq) ? `<details data-codet="${esc(r.key)}" ${coOpen.has(r.key) ? 'open' : ''}><summary>怎麼算的</summary>${r.parts.map(p => `<div class="kv"><span>${esc(p.name)}${p.dq ? `　${p.dq > 0 ? '+' : '−'}${fq(Math.abs(p.dq))} ${esc(p.unit)}` : ''}</span><b>${p.amt ? nts(p.amt) : '—'}</b></div>`).join('')}</details>` : ''}</div>
+    <div class="co-a">${amtHtml(r.amt)}${ro || !r.revert ? '' : `<button class="btn btn-ghost sm" data-deal="undo" data-key="${esc(r.key)}">撤回這項</button>`}</div></div>`;
+}
+const coOpen = new Set();
+function dealHtml(ro) {
+  const d = P.deal;
+  if (!d) return `<h2 class="first">合約與變更</h2><div class="pm-empty"><b>簽約後，改圖就自動算追加減</b><span>把目前的圖面、數量和單價鎖定成合約版。之後每次改圖，系統會列出改了什麼、加減多少錢、完工日差幾天，屋主簽名後才生效，並另外列入請款。</span>${ro ? '' : '<button class="btn btn-primary" data-deal="lock">鎖定為合約版</button>'}</div>`;
+  const x = dealDiff(), now = dealTotal(), money = x.rows.filter(r => r.amt), free = x.rows.filter(r => !r.amt), ix = r => x.rows.indexOf(r), dr = d.draft || {}, imp = x.imp, redo = imp ? imp.rows.filter(r => r.redo) : [];
+  const signed = d.cos.length ? `<h3>已簽認的變更單</h3><div class="table co-list">${d.cos.map(c => { const ok = coOk.get(c.id)?.ok; return `<div class="tr"><span><b>${esc(c.no)}</b><small>${esc(c.date)}</small></span><span>${esc(c.note || c.rows.slice(0, 2).map(r => r.label).join('、') || c.adj.map(a => a.name).join('、'))}<small>${esc(c.sign.name)} ${c.sign.how === 'photo' ? '回簽' : '現場簽名'}，驗證碼 ${esc(shortHash(c.hash))}${ok === false ? '<em class="co-warn">內容與簽認時不同</em>' : ok ? '，內容相符' : ''}</small></span><span class="num">${amtHtml(c.net)}<small>${c.days ? `${c.days > 0 ? '+' : '−'}${Math.abs(c.days)} 天` : '工期不變'}</small></span><span><button class="btn sm" data-deal="pdf" data-co="${c.id}">下載 PDF</button></span></div>`; }).join('')}</div>` : '';
+  const pend = !x.any ? '<div class="pm-empty"><b>圖面和簽認的內容相同</b><span>直接回平面圖修改，這裡會自動列出差異和金額。</span></div>' : `<div class="co-box">
+      ${money.map(r => dealRow(r, ix(r), ro)).join('')}
+      ${free.length ? `<details class="co-free" data-codet="free" ${coOpen.has('free') || !money.length ? 'open' : ''}><summary>不影響金額的調整 ${free.length} 項</summary>${free.map(r => dealRow(r, ix(r), ro)).join('')}</details>` : ''}
+      ${(dr.adj || []).map(a => `<div class="co-row adj" data-adj="${a.id}"><i class="co-n">＋</i><div class="co-t"><input class="pm-in" data-adjf="name" value="${esc(a.name)}" placeholder="例如：水電拆改費" aria-label="項目名稱"></div><div class="co-a"><input class="pm-in num" type="number" inputmode="numeric" data-adjf="amt" value="${a.amt || ''}" placeholder="金額" aria-label="金額，減帳請填負數">${ro ? '' : `<button class="icon-btn" data-deal="adjdel" aria-label="刪除這項">${IC.close}</button>`}</div></div>`).join('')}
+      ${ro ? '' : `<div class="co-add"><button class="btn sm" data-deal="adj">${IC.plus}加一筆費用或折讓</button>${redo.filter(r => !(dr.adj || []).some(a => a.name.startsWith(r.name))).map(r => `<button class="btn sm" data-deal="adj" data-name="${esc(r.name)}費">${IC.plus}${esc(r.name)}費</button>`).join('')}</div>`}
+      ${imp && imp.rows.length ? `<div class="co-sch"><h4>工期影響</h4>${imp.rows.map(r => `<label><span>${esc(r.name)}${r.redo ? '<em class="co-warn">已完工</em>' : ''}</span><span>${r.from ? `${r.from} 天 → ` : ''}<input class="pm-in num" type="number" min="0" data-coday="${r.k}" value="${r.to}" aria-label="${esc(r.name)}天數"> 天</span></label>`).join('')}</div>` : ''}
+      <div class="co-sum"><div class="kv"><span>小計</span><b>${nts(x.sub)}</b></div><div class="kv"><span>管理費 ${d.base.feePct}%${d.base.tax === false ? '' : '與營業稅 5%'}（依合約）</span><b>${nts(x.fee + x.tax)}</b></div><div class="kv big"><span>${x.net < 0 ? '追減' : '追加'}合計</span><b class="${x.net < 0 ? 'neg' : 'pos'}">${nts(x.net) || 'NT$ 0'}</b></div><div class="kv"><span>變更後總價</span><b>${nt(now + x.net)}</b></div>${imp ? `<div class="kv"><span>完工日</span><b>${imp.days ? `${md(imp.end0)} → ${md(imp.end1)}（${imp.days > 0 ? '延後' : '提前'} ${Math.abs(imp.days)} 天）` : `${md(imp.end0)}，不變`}</b></div>` : ''}</div>
+      ${ro ? '' : `<input class="pm-in" data-dealf="note" value="${esc(dr.note || '')}" placeholder="變更原因，例如：屋主希望主臥加大衣櫃" aria-label="變更原因" maxlength="80">
+      <div class="row-btns"><button class="btn btn-primary" data-deal="sign">請屋主簽認 ${coNo()}</button><button class="btn" data-deal="draftpdf">下載待簽 PDF</button><button class="btn btn-ghost" data-deal="undoall">全部撤回</button></div>`}</div>`;
+  return `<h2 class="first">合約與變更</h2><div class="co-head"><div><span>合約金額</span><b>${nt(d.total)}</b><small>${esc(d.date)} ${esc(d.client || '')}</small></div><div><span>已簽變更 ${d.cos.length} 張</span><b>${nts(now - d.total) || 'NT$ 0'}</b><small>${d.cos.length ? `最近一次 ${esc(d.cos.at(-1).date)}` : '還沒有變更單'}</small></div><div class="hl"><span>目前總價</span><b>${nt(now)}</b><small>${x.any ? `另有未簽認 ${nts(x.net)}` : '圖面與簽認內容一致'}</small></div></div>
+    ${x.any ? `<h3>還沒簽認的變更</h3>` : ''}${pend}${signed}${!ro && !d.cos.length ? '<div class="row-btns" style="margin-top:10px"><button class="btn btn-ghost" data-deal="unlock">解除合約鎖定</button></div>' : ''}`;
+}
+const shortHash = h => (h || '').slice(0, 12).toUpperCase().replace(/(.{4})(?=.)/g, '$1-');
+// checks each signed change order against its fingerprint, including the signature and drawing if they are loaded
+async function checkCos() {
+  let news = false;
+  for (const c of P.deal?.cos || []) {
+    const sig = JSON.stringify([c.rows, c.net, c.sign, c.files, Object.keys(c.files || {}).filter(id => IMGS[id]).length]); if (coOk.get(c.id)?.sig === sig) continue;
+    let ok = await seal(c) === c.hash; for (const [id, h] of Object.entries(c.files || {})) if (IMGS[id] && await digest(IMGS[id]) !== h) ok = false;
+    coOk.set(c.id, { sig, ok }); news = true;
+  }
+  if (news && tab === 'pm' && !busy()) renderPm();
+}
+function openLock() {
+  const lv = new Set(floorSheets().map(s => s.id)), first = pmSheet().id, sheets = P.sheets.filter(s => s.walls.length || s.rooms.length), pick = s => s.id === first || (lv.has(s.id) && s.level?.name !== pmSheet().level?.name && lv.has(first));
+  $('#dealBody').innerHTML = `<div class="dlg-in"><h2>鎖定為合約版</h2><p>目前的圖面、數量和單價會成為之後計算追加減的基準。鎖定後仍然可以自由改圖。</p>
+    <h3>哪些圖面屬於這份合約</h3><div class="pdf-opts">${sheets.map(s => `<label class="chk"><input type="checkbox" data-locksheet="${s.id}" ${pick(s) ? 'checked' : ''}>${esc(s.no)} ${esc(s.title)}　${nt(withSheet(s, () => estimate().total))}</label>`).join('')}</div><p class="note sm">同一層樓的平面和天花圖只勾一張，不同樓層才一起勾，避免重複計價。</p>
+    <div class="fields two"><div class="f"><label for="lkClient">屋主姓名</label><input id="lkClient" maxlength="20" autocomplete="off"></div><div class="f"><label for="lkFirm">設計公司</label><input id="lkFirm" value="${esc(P.firm || '')}" maxlength="24" placeholder="顯示在圖框與變更單"></div></div>
+    <div class="fields two" style="margin-top:10px"><div class="f"><label for="lkTotal">合約總價（議價後，含稅）</label><input id="lkTotal" type="number" inputmode="numeric" min="0"></div><div class="f"><label for="lkDate">簽約日</label><input id="lkDate" type="date" value="${fromDate(new Date())}"></div></div><p class="note sm" id="lkNote"></p>
+    <div class="row-btns" style="margin-top:14px"><button class="btn btn-primary" data-dd="lock">鎖定</button><button class="btn" data-dd="close">取消</button></div></div>`;
+  let typed = false; const upd = () => { const t = lockCalc(); if (!typed) $('#lkTotal').value = t; const v = +$('#lkTotal').value || 0; $('#lkNote').textContent = `依圖面計算 ${nt(t)}${v && v !== t ? `，議價差 ${nts(v - t)}` : ''}`; $('[data-dd="lock"]').disabled = !t || !v; };
+  $('#dealBody').oninput = e => { if (e.target.id === 'lkTotal') typed = true; upd(); }; upd(); $('#dealDlg').showModal();
+}
+const lockIds = () => $$('[data-locksheet]').filter(c => c.checked).map(c => c.dataset.locksheet);
+const lockCalc = () => { const sub = lockIds().reduce((a, id) => a + withSheet(P.sheets.find(s => s.id === id), () => estimate().sub), 0), fee = Math.round(sub * (P.feePct ?? 10) / 100); return sub + fee + (P.tax === false ? 0 : Math.round((sub + fee) * .05)); };
+function baseNow(ids) {
+  const used = {}; for (const id of ids) { const sh = P.sheets.find(s => s.id === id); if (sh) withSheet(sh, () => estimate().lines.forEach(l => { if (!l.x) used[l.key] = l.price; })); }
+  // unit prices are written into the project, so a later change to the default price list cannot move a signed contract
+  P.prices = { ...used, ...(P.prices || {}) };
+  return { at: Date.now(), prices: { ...P.prices }, feePct: P.deal?.base.feePct ?? P.feePct ?? 10, tax: P.deal ? P.deal.base.tax : P.tax !== false, sheets: ids.map(id => P.sheets.find(s => s.id === id)).filter(Boolean).map(snapshot) };
+}
+function lockDeal() {
+  const ids = lockIds(), calc = lockCalc(), total = Math.round(+$('#lkTotal').value || 0); if (!ids.length || !total) return; const client = $('#lkClient').value.trim(), date = $('#lkDate').value || fromDate(new Date()), firm = $('#lkFirm').value.trim();
+  pmEdit(() => { P.firm = firm || P.firm; const base = baseNow(ids); P.deal = { date, client, sheets: ids, calc, total, base, cos: [], draft: { note: '', adj: [], days: {} } }; });
+  $('#dealDlg').close(); flash('合約版已鎖定，之後改圖會自動算追加減');
+}
+/* signing */
+const pad = { strokes: [], cur: null, photo: null, how: 'pen' };
+function openSign() {
+  const x = dealDiff(); if (!x?.any) return; Object.assign(pad, { strokes: [], cur: null, photo: null, how: 'pen' });
+  $('#dealBody').innerHTML = `<div class="dlg-in"><h2 tabindex="-1" autofocus>變更單 ${coNo()}</h2><div class="sg-sum"><div><span>${x.net < 0 ? '追減' : '追加'}金額</span><b class="${x.net < 0 ? 'neg' : 'pos'}">${nts(x.net) || 'NT$ 0'}</b></div><div><span>變更後總價</span><b>${nt(dealTotal() + x.net)}</b></div>${x.imp ? `<div><span>完工日</span><b>${md(x.imp.end1)}${x.imp.days ? `（${x.imp.days > 0 ? '+' : '−'}${Math.abs(x.imp.days)} 天）` : ''}</b></div>` : ''}</div>
+    <ol class="sg-list">${x.rows.map(r => `<li><span>${esc(r.label)}<small>${esc([r.room, r.detail].filter(Boolean).join('，'))}</small></span><b>${r.amt ? nts(r.amt) : '—'}</b></li>`).join('')}${(P.deal.draft.adj || []).filter(a => +a.amt).map(a => `<li><span>${esc(a.name || '其他費用')}</span><b>${nts(+a.amt)}</b></li>`).join('')}</ol><p class="note sm">項目金額未含管理費與稅。</p>
+    <div class="seg seg-full" role="group" aria-label="簽認方式"><button data-how="pen" aria-pressed="true">現場簽名</button><button data-how="photo" aria-pressed="false">上傳回簽照片</button></div>
+    <div id="sgPen"><canvas id="sgCv" aria-label="在這裡簽名"></canvas><button class="btn btn-ghost sm" data-dd="clear">清除重簽</button></div>
+    <div id="sgPhoto" hidden><label class="btn">選擇照片<input type="file" id="sgFile" accept="image/*" hidden></label><img id="sgPrev" alt="回簽照片" hidden></div>
+    <div class="f"><label for="sgName">簽認人姓名</label><input id="sgName" value="${esc(P.deal.client || '')}" maxlength="20" autocomplete="off"></div><p class="note sm">簽認後這張變更單的內容就固定下來。要再調整，請另開一張。</p><p class="note" id="sgMsg" role="alert"></p>
+    <div class="row-btns"><button class="btn btn-primary" data-dd="sign">同意變更並簽認</button><button class="btn" data-dd="close">先不簽</button></div></div>`;
+  $('#dealBody').oninput = null; $('#dealDlg').showModal(); padInit();
+}
+function padInit() {
+  const c = $('#sgCv'), r = c.getBoundingClientRect(), k = Math.min(3, devicePixelRatio || 1); c.width = r.width * k; c.height = r.height * k; const g = c.getContext('2d'); g.scale(k, k);
+  const at = e => { const b = c.getBoundingClientRect(); return [e.clientX - b.left, e.clientY - b.top]; };
+  const paint = () => { g.clearRect(0, 0, r.width, r.height); g.strokeStyle = '#1B2A6B'; g.lineWidth = 2.4; g.lineCap = g.lineJoin = 'round'; for (const s of pad.strokes) { g.beginPath(); s.forEach(([x, y], i) => { const p = s[i - 1]; if (!p) g.moveTo(x, y); else g.quadraticCurveTo(p[0], p[1], (p[0] + x) / 2, (p[1] + y) / 2); }); if (s.length === 1) g.lineTo(s[0][0] + .1, s[0][1]); g.stroke(); } };
+  c.onpointerdown = e => { e.preventDefault(); $('#sgMsg').textContent = ''; if (pad.cur) return; try { c.setPointerCapture(e.pointerId); } catch (er) { /* synthetic events have no capture */ } pad.cur = e.pointerId; pad.strokes.push([at(e)]); paint(); };
+  c.onpointermove = e => { if (pad.cur !== e.pointerId) return; for (const q of e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e]) pad.strokes.at(-1).push(at(q)); paint(); };
+  c.onpointerup = c.onpointercancel = e => { if (pad.cur === e.pointerId) pad.cur = null; }; pad.clear = () => { pad.strokes = []; paint(); };
+}
+function inkPng() {
+  const c = $('#sgCv'), k = c.width / c.getBoundingClientRect().width, ps = pad.strokes.flat(), m = 6, x0 = Math.min(...ps.map(q => q[0])) - m, y0 = Math.min(...ps.map(q => q[1])) - m, w = Math.max(...ps.map(q => q[0])) + m - x0, h = Math.max(...ps.map(q => q[1])) + m - y0, o = document.createElement('canvas');
+  o.width = Math.ceil(w * k); o.height = Math.ceil(h * k); o.getContext('2d').drawImage(c, -x0 * k, -y0 * k); return o.toDataURL('image/png');
+}
+const inkLen = () => pad.strokes.reduce((a, s) => a + s.reduce((b, q, i) => i ? b + Math.hypot(q[0] - s[i - 1][0], q[1] - s[i - 1][1]) : 0, 0), 0);
+async function photoData(file, max = 1400) {
+  const url = URL.createObjectURL(file);
+  try { const im = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; }), k = Math.min(1, max / Math.max(im.naturalWidth, im.naturalHeight)), c = document.createElement('canvas'); c.width = Math.round(im.naturalWidth * k); c.height = Math.round(im.naturalHeight * k); const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(im, 0, 0, c.width, c.height); return c.toDataURL('image/jpeg', .8); } finally { URL.revokeObjectURL(url); }
+}
+// the change order as it stands: a draft while id is empty
+function coDraft() {
+  const x = dealDiff(), d = P.deal, dr = d.draft || {}, before = dealTotal();
+  return { no: coNo(), date: fromDate(new Date()), note: dr.note || '', client: d.client || '', contract: d.total, before, rows: x.rows.map(({ revert, key, col, ...r }) => clone(r)), adj: (dr.adj || []).filter(a => +a.amt).map(a => ({ name: a.name || '其他費用', amt: +a.amt })), sub: x.sub, fee: x.fee, tax: x.tax, feePct: d.base.feePct, net: x.net, after: before + x.net,
+    tasks: x.imp ? x.imp.rows.map(({ name, from, to, redo }) => ({ name, from, to, redo: !!redo })) : [], end0: x.imp?.end0 || '', end1: x.imp?.end1 || '', days: x.imp?.days || 0 };
+}
+async function signCo() {
+  const msg = t => { $('#sgMsg').textContent = t; }, name = $('#sgName').value.trim(), btn = $('[data-dd="sign"]');
+  if (pad.how === 'pen' && inkLen() < 40) return msg('請先在框內簽名。'); if (pad.how === 'photo' && !pad.photo) return msg('請先選擇回簽的照片。'); if (!name) { $('#sgName').focus(); return msg('請填寫簽認人姓名。'); }
+  btn.disabled = true;
+  try {
+    const x = dealDiff(), co = { id: uid(), at: Date.now(), ...coDraft() }, sig = uid(), files = {}, add = {};
+    add[sig] = pad.how === 'pen' ? inkPng() : pad.photo; await document.fonts?.ready;
+    co.plans = [...new Set(co.rows.filter(r => r.box?.length).map(r => r.sid))].map(sid => { const id = uid(); add[id] = revPage(P.sheets.find(s => s.id === sid) || P.deal.base.sheets.find(s => s.id === sid), co).c.toDataURL('image/jpeg', .82); return id; });
+    for (const id of Object.keys(add)) files[id] = await digest(add[id]);
+    co.sign = { name, how: pad.how, img: sig, at: Date.now() }; co.files = files; co.hash = await seal(co);
+    Object.assign(IMGS, add); saveImgs();
+    P.edited = true; P.at = Date.now(); P.deal.cos.push(co); if (x.imp) P.pm = { ...P.pm, tasks: x.imp.plan.tasks };
+    P.deal.base = baseNow(P.deal.sheets); P.deal.draft = { note: '', adj: [], days: {} };
+    // a signature cannot be undone, so the undo history starts over from here
+    hist.length = 0; fut.length = 0; coOpen.clear(); changed();
+    const saved = cloud.pid || await saveNow(); $('#dealDlg').close(); if (saved === false) alert('變更單已簽認，但這台裝置存不下。請立刻用「匯出 → 儲存專案檔」備份。');
+    flash(`${co.no} 已簽認`); renderPm(); $(`[data-co="${co.id}"]`)?.focus();
+  } catch (e) { console.error(e); msg('簽認沒有完成，請再試一次。圖面和金額都沒有變動。'); btn.disabled = false; }
+}
+/* change order PDF: summary, itemised list, marked-up drawings */
+function revPage(sh, co, info = {}) {
+  const full = { ...blankSheet(sh.no, sh.title), ...sh };
+  return planPage(full, 'a4', { title: `${co.no} 變更圖說`, no: `${co.no}-${sh.no}`, page: 1, total: 1, date: co.date.replaceAll('-', '/'), ...info }, false, false, px => drawRev(px, co.rows, sh.id));
+}
+function wrap(g, str, max) { const out = []; let cur = ''; for (const ch of String(str ?? '')) { if (cur && g.measureText(cur + ch).width > max) { out.push(cur); cur = ch.trim() ? ch : ''; } else cur += ch; } out.push(cur); return out; }
+async function coPages(co) {
+  const pages = [], m = v => v * PD, sigIm = co.sign && IMGS[co.sign.img] ? await loadImg(IMGS[co.sign.img]).catch(() => null) : null; let g, a, y, pg;
+  const T0 = (s, x, yy, size, o = {}) => { g.font = `${o.w || 400} ${m(size)}px ${FONT}`; g.fillStyle = o.c || '#23241F'; g.textBaseline = 'alphabetic'; g.textAlign = o.r ? 'right' : 'left'; g.fillText(s, m(x), m(yy)); g.textAlign = 'left'; };
+  const rule = (yy, c = '#DEDDD3') => { g.strokeStyle = c; g.lineWidth = m(.2); g.beginPath(); g.moveTo(m(a.ax + 2), m(yy)); g.lineTo(m(a.ax + a.aw - 2), m(yy)); g.stroke(); };
+  const date = co.date.replaceAll('-', '/');
+  const stamp = q => {
+    g = q.g; const tx = q.w - 10 - 64, sy = q.h - 10 - 20;
+    if (co.sign) { if (co.sign.how === 'photo') T0('見回簽影本', tx + 28, sy + 13, 3, { c: '#47483F' }); else if (sigIm) { const k = Math.min(m(38) / sigIm.naturalWidth, m(13) / sigIm.naturalHeight); g.drawImage(sigIm, m(tx + 22), m(sy + 5), sigIm.naturalWidth * k, sigIm.naturalHeight * k); } T0(fitText(g, co.sign.name, m(34)), tx + 3, sy + 11, 3); T0(co.date, tx + 3, sy + 16, 2.4, { c: '#6B6B62' }); }
+  };
+  const page = () => { pg = newPage('a4'); a = drawFrame(pg, { title: `變更單 ${co.no}`, no: co.no, scale: '無', page: 1, total: 1, date }); pages.push(pg); stamp(pg); };
+  page(); T0(`變更單 ${co.no}`, a.ax + 2, a.ay + 9, 7, { w: 700 }); T0(co.sign ? '已簽認' : '待簽認', a.ax + a.aw - 2, a.ay + 9, 4.4, { w: 700, c: co.sign ? '#2E7D5B' : REV, r: true });
+  T0(`${P.name}　業主 ${co.client || '＿＿＿＿＿＿'}　日期 ${co.date}`, a.ax + 2, a.ay + 16, 3.1, { c: '#47483F' }); y = a.ay + 20; if (co.note) { g.font = `400 ${m(3.1)}px ${FONT}`; for (const l of wrap(g, `變更原因：${co.note}`, m(a.aw - 4))) { T0(l, a.ax + 2, y + 2, 3.1); y += 5; } }
+  const cells = [['原合約金額', nt(co.contract)], ['本次變更前總價', nt(co.before)], [co.net < 0 ? '本次追減' : '本次追加', nts(co.net) || 'NT$ 0'], ['變更後總價', nt(co.after)], ...(co.end1 ? [['完工日', co.days ? `${md(co.end1)}（${co.days > 0 ? '+' : '−'}${Math.abs(co.days)} 天）` : `${md(co.end1)} 不變`]] : [])], cw = (a.aw - 4) / cells.length;
+  y += 2; g.fillStyle = '#ECEFE3'; g.fillRect(m(a.ax + 2), m(y), m(a.aw - 4), m(15)); cells.forEach(([l, v], i) => { T0(l, a.ax + 5 + i * cw, y + 5.4, 2.6, { c: '#6B6B62' }); T0(v, a.ax + 5 + i * cw, y + 11.4, 3.5, { w: 700, c: i === 2 ? co.net < 0 ? '#2E7D5B' : REV : undefined }); }); y += 21;
+  const X = [a.ax + 4, a.ax + 13, a.ax + a.aw - 4], W = [a.aw - 60], room = h => { if (y + h > a.ay + a.ah - 6) { page(); y = a.ay + 8; head(); } };
+  const head = () => { T0('項次', X[0] - 1, y, 2.6, { c: '#6B6B62' }); T0('變更內容', X[1], y, 2.6, { c: '#6B6B62' }); T0('金額（未含管理費與稅）', X[2], y, 2.6, { c: '#6B6B62', r: true }); y += 2; rule(y, '#23241F'); y += 1; };
+  head();
+  const item = (n, title, sub, amt) => { g.font = `400 ${m(2.7)}px ${FONT}`; const ls = sub ? wrap(g, sub, m(W[0])) : [], h = 6 + ls.length * 4; room(h); T0(n, X[0], y + 4.6, 3); T0(title, X[1], y + 4.6, 3.1, { w: 500 }); T0(amt, X[2], y + 4.6, 3.1, { r: true }); ls.forEach((l, i) => T0(l, X[1], y + 8.8 + i * 4, 2.7, { c: '#47483F' })); y += h + 1; rule(y); };
+  const K = { add: '新增', chg: '變更', rem: '取消' };
+  co.rows.forEach((r, i) => item(String(i + 1), `${K[r.kind]}　${r.label}${r.room && r.room !== r.label ? `（${r.room}）` : ''}`, [r.detail, r.amt ? r.parts.filter(p => p.amt).map(p => `${p.name}${p.dq ? ` ${p.dq > 0 ? '+' : '−'}${fq(Math.abs(p.dq))} ${p.unit}` : ''} ${nts(p.amt)}`).join('；') : ''].filter(Boolean).join('｜'), r.amt ? nts(r.amt) : '不影響金額'));
+  co.adj.forEach((r, i) => item(String(co.rows.length + i + 1), r.name, '', nts(r.amt)));
+  room(26); y += 2; for (const [l, v, b] of [['小計', nts(co.sub)], [`工程管理費 ${co.feePct}%`, nts(co.fee)], ...(co.tax ? [['營業稅 5%', nts(co.tax)]] : []), [co.net < 0 ? '追減合計' : '追加合計', nts(co.net) || 'NT$ 0', 1]]) { y += b ? 6 : 5; T0(l, X[2] - 60, y, b ? 3.6 : 3, { w: b ? 700 : 400 }); T0(v || 'NT$ 0', X[2], y, b ? 3.8 : 3, { w: b ? 700 : 400, r: true }); }
+  if (co.tasks.length) { y += 9; room(10 + co.tasks.length * 5); T0('工期調整', X[1], y, 3.1, { w: 700 }); for (const t of co.tasks) { y += 5; T0(`${t.name}：${t.from ? `${t.from} 天 → ` : ''}${t.to} 天${t.redo ? '（原工項已完工，另排拆改）' : ''}`, X[1], y, 2.9); } }
+  if (co.sign) T0(`${co.sign.how === 'photo' ? '回簽' : '現場簽名'}　${new Date(co.sign.at).toLocaleString('zh-TW', { hour12: false })}　驗證碼 ${shortHash(co.hash)}`, a.ax + 2, a.ay + a.ah - 1, 2.5, { c: '#6B6B62' });
+  const pics = co.sign ? (co.plans || []).map(id => IMGS[id]).filter(Boolean) : null;
+  if (pics) for (const d of pics) { const im = await loadImg(d), q = newPage('a4'); q.g.drawImage(im, 0, 0, q.c.width, q.c.height); stamp(q); pages.push(q); }
+  else for (const sid of new Set(co.rows.filter(r => r.box?.length).map(r => r.sid))) { const sh = P.sheets.find(s => s.id === sid); if (sh) pages.push(revPage(sh, co)); }
+  if (co.sign?.how === 'photo' && sigIm) { const q = newPage('a4'), b = drawFrame(q, { title: `${co.no} 回簽影本`, no: co.no, scale: '無', page: 1, total: 1, date }), k = Math.min(m(b.aw) / sigIm.naturalWidth, m(b.ah) / sigIm.naturalHeight); q.g.drawImage(sigIm, m(b.ax) + (m(b.aw) - sigIm.naturalWidth * k) / 2, m(b.ay), sigIm.naturalWidth * k, sigIm.naturalHeight * k); pages.push(q); }
+  return pages;
+}
+async function saveCoPdf(co) {
+  flash('正在產生變更單 PDF');
+  try { await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js'); await document.fonts?.ready; savePages(await coPages(co), 'a4', `${P.code}-變更單-${co.no}${co.sign ? '' : '-待簽'}.pdf`); }
+  catch (e) { console.error(e); alert('產生 PDF 失敗，請確認網路連線後再試一次。'); }
+}
+$('#pmPage').addEventListener('click', e => {
+  const b = e.target.closest('[data-deal]'); if (!b) return; const k = b.dataset.deal, d = P.deal;
+  if (k === 'pdf') { saveCoPdf(d.cos.find(c => c.id === b.dataset.co)); return; } if (readOnly()) return;
+  if (k === 'lock') openLock();
+  if (k === 'sign') openSign();
+  if (k === 'draftpdf') saveCoPdf(coDraft());
+  if (k === 'unlock' && confirm('解除合約鎖定？圖面不會變動，但會停止計算追加減。')) pmEdit(() => { delete P.deal; });
+  if (k === 'undo') { const r = dealDiff().rows.find(x => x.key === b.dataset.key); if (r?.revert) { pmEdit(() => { r.revert(); sel = null; }); flash(`已撤回「${r.label}」`); } }
+  if (k === 'undoall' && confirm('把圖面還原成上次簽認的內容？可以用「復原」找回。')) pmEdit(() => { for (const s of d.base.sheets) { const live = P.sheets.find(x => x.id === s.id); if (live) { for (const f of [...KEEP, 'extras', 'estOff']) { if (s[f] == null) delete live[f]; else live[f] = clone(s[f]); } } else P.sheets.push({ ...blankSheet(s.no, s.title), ...clone(s) }); } P.prices = { ...P.prices, ...d.base.prices }; d.draft = { note: '', adj: [], days: {} }; sel = null; });
+  if (k === 'adj') pmEdit(() => { const dr = (d.draft = d.draft || {}); (dr.adj = dr.adj || []).push({ id: uid(), name: b.dataset.name || '', amt: 0 }); });
+  if (k === 'adj') { const rows = $$('[data-adj]'), i = rows.at(-1)?.querySelector(b.dataset.name ? '[data-adjf="amt"]' : '[data-adjf="name"]'); i?.focus(); }
+  if (k === 'adjdel') { const id = b.closest('[data-adj]').dataset.adj; pmEdit(() => { d.draft.adj = d.draft.adj.filter(a => a.id !== id); }); }
+});
+$('#pmPage').addEventListener('change', e => {
+  const i = e.target, d = P.deal; if (!d) return; const dr = (d.draft = d.draft || {});
+  if (i.dataset.dealf) pmEdit(() => { dr.note = i.value.trim(); }, true);
+  if (i.dataset.adjf) { const a = dr.adj.find(x => x.id === i.closest('[data-adj]').dataset.adj); pmEdit(() => { a[i.dataset.adjf] = i.dataset.adjf === 'amt' ? Math.round(+i.value || 0) : i.value.trim(); }, i.dataset.adjf === 'name'); }
+  if (i.dataset.coday) pmEdit(() => { (dr.days = dr.days || {})[i.dataset.coday] = Math.max(0, Math.round(+i.value || 0)); });
+});
+$('#pmPage').addEventListener('toggle', e => { const k = e.target.dataset?.codet; if (k) e.target.open ? coOpen.add(k) : coOpen.delete(k); }, true);
+$('#dealDlg').addEventListener('click', e => {
+  const b = e.target.closest('[data-dd],[data-how]'); if (!b) return; const k = b.dataset.dd;
+  if (b.dataset.how) { pad.how = b.dataset.how; $$('#dealDlg [data-how]').forEach(x => x.setAttribute('aria-pressed', x === b)); $('#sgPen').hidden = pad.how !== 'pen'; $('#sgPhoto').hidden = pad.how !== 'photo'; }
+  if (k === 'close') $('#dealDlg').close(); if (k === 'lock') lockDeal(); if (k === 'clear') pad.clear(); if (k === 'sign') signCo();
+});
+$('#dealDlg').addEventListener('change', async e => { if (e.target.id !== 'sgFile' || !e.target.files[0]) return; try { pad.photo = await photoData(e.target.files[0]); const im = $('#sgPrev'); im.src = pad.photo; im.hidden = false; } catch (er) { $('#sgMsg').textContent = '無法讀取這張照片，請改用 JPG 或 PNG。'; } });
+$('#dealChip').onclick = () => { setTab('pm'); $('#pmPage').scrollTop = 0; };
+
 /* ============ project management ============ */
 let pmOpen = null, pmPhotoFor = null;
 const pmSheet = () => P.sheets.find(s => s.id === P.pm?.sheet) || P.sheets.find(s => s.walls.length) || P.sheets[0];
 function pmStats(sh) {
   return withSheet(sh, () => ({ ping: S.rooms.reduce((a, r) => a + roomArea(r), 0) / PING, baths: S.rooms.filter(r => /浴|衛|廁/.test(r.name)).length, tileRooms: S.rooms.filter(r => r.tile || ['tile', 'stone', 'slate', 'terrazzo'].includes(r.floor)).length, ac: S.mep.filter(m => m.kind === 'ac').length, cabs: S.items.filter(i => CAB_KINDS.includes(i.kind)).length }));
 }
+const pctSum = pm => Math.round(pm.pays.reduce((a, p) => a + p.pct, 0) * 100) / 100;
 const pmTotal = () => withSheet(pmSheet(), () => estimate().total);
 const md = s => { const d = toDate(s); return `${d.getMonth() + 1}/${d.getDate()}`; };
 function renderPm() {
   const el = $('#pmIn'), ro = readOnly();
   if (!P.pm) {
     const st = pmStats(pmSheet());
-    el.innerHTML = `<h1>工程管理</h1><p class="lede">依照圖面自動排出施工順序與工期，再分派工班、在現場逐項拍照驗收，並依進度請款。</p>
-      <div class="pm-empty"><b>依 ${esc(pmSheet().no)} ${esc(pmSheet().title)} 建立工程排程</b><span>${st.ping.toFixed(1)} 坪，${st.baths} 間浴室，${st.cabs} 座櫃體，${st.ac} 台冷氣。工期是常見住宅翻修的估算，建立後都可以調整。</span>
+    el.innerHTML = `<h1>工程管理</h1><p class="lede">鎖定合約、追蹤改圖造成的追加減，並依圖面排出工期、拍照驗收和請款。</p>
+      ${dealHtml(ro)}<h2>工程進度</h2><div class="pm-empty"><b>依 ${esc(pmSheet().no)} ${esc(pmSheet().title)} 建立工程排程</b><span>${st.ping.toFixed(1)} 坪，${st.baths} 間浴室，${st.cabs} 座櫃體，${st.ac} 台冷氣。工期是常見住宅翻修的估算，建立後都可以調整。</span>
       ${ro ? '' : '<button class="btn btn-primary" data-pm="create">建立工程排程</button>'}</div>`;
-    return;
+    if (ro) $$('#pmIn input').forEach(i => { i.disabled = true; }); checkCos(); return;
   }
   const pm = P.pm, sc = schedule(pm, !!pm.sundays), t0 = toDate(sc.start), span = Math.max(1, (toDate(sc.end) - t0) / 864e5 + 1), x = s => ((toDate(s) - t0) / 864e5) / span * 100;
-  const today = fromDate(new Date()), tx = today >= sc.start && today <= sc.end ? x(today) : null, total = pmTotal(), pays = payments(pm, total);
+  const today = fromDate(new Date()), tx = today >= sc.start && today <= sc.end ? x(today) : null, deal = P.deal, total = deal ? deal.total : pmTotal(), bill = billing(pm.pays, total, deal?.cos), pays = bill.rows;
   const weeks = []; for (let d = new Date(t0); d <= toDate(sc.end); d.setDate(d.getDate() + 7)) weeks.push(fromDate(d));
   const doneN = pm.tasks.filter(t => t.done).length;
-  el.innerHTML = `<h1>工程管理</h1><p class="lede">施工順序依前置工項自動排定（週日${pm.sundays ? '照常' : '不'}施工）。點一個工項可以設定工班、勾選驗收項目並拍照存證。</p>
+  el.innerHTML = `<h1>工程管理</h1>${dealHtml(ro)}<h2>工程進度</h2><p class="lede" style="margin-bottom:12px">施工順序依前置工項自動排定（週日${pm.sundays ? '照常' : '不'}施工）。點一個工項可以設定工班、勾選驗收項目並拍照存證。</p>
     <div class="pm-head">
       <div class="f"><label>開工日</label><input type="date" data-pmf="start" value="${pm.start}"></div>
-      <div class="f"><label>估價依據</label><select data-pmf="sheet">${P.sheets.map(s => `<option value="${s.id}" ${s === pmSheet() ? 'selected' : ''}>${esc(s.no)} ${esc(s.title)}</option>`).join('')}</select></div>
+      <div class="f"><label>估價依據</label><select data-pmf="sheet" ${deal ? 'disabled title="合約已鎖定"' : ''}>${P.sheets.map(s => `<option value="${s.id}" ${s === pmSheet() ? 'selected' : ''}>${esc(s.no)} ${esc(s.title)}</option>`).join('')}</select></div>
       <label class="chk"><input type="checkbox" data-pmf="sundays" ${pm.sundays ? 'checked' : ''}>週日施工</label>
       <div class="pm-sum"><b>${md(sc.start)} 開工，${md(sc.end)} 完工</b><span>共 ${sc.days} 天，完成 ${doneN} / ${pm.tasks.length} 項</span></div>
     </div>
@@ -2576,16 +2864,17 @@ function renderPm() {
         ${pmOpen === t.id ? pmTaskHtml(t, ro) : ''}`; }).join('')}
     </div>
     ${ro ? '' : '<div class="row-btns" style="margin-top:12px"><button class="btn" data-pm="addTask">新增工項</button><button class="btn btn-ghost" data-pm="regen">依目前圖面重新產生</button></div>'}
-    <h2>請款</h2><p class="lede" style="margin-bottom:12px">依 ${esc(pmSheet().no)} 估價總額 ${nt(total)}（含管理費與稅）分期。</p>
+    <h2>請款</h2><p class="lede" style="margin-bottom:12px">${deal ? `合約 ${nt(deal.total)} 依比例分期，每張簽認的變更單單獨請款。目前總價 ${nt(bill.total)}，已收 ${nt(bill.paid)}。` : `依 ${esc(pmSheet().no)} 估價總額 ${nt(total)}（含管理費與稅）分期。`}</p>
     <div class="table pm-pays"><div class="tr head"><span>期別</span><span>比例</span><span>請款時間點</span><span>金額</span><span>狀態</span></div>
-      ${pays.map(p => { const at = sc.rows.find(r => r.t.id === p.after); return `<div class="tr" data-pay="${p.id}"><span><input class="pm-in" data-payf="name" value="${esc(p.name)}" aria-label="期別名稱"></span><span><input class="pm-in num" type="number" data-payf="pct" value="${p.pct}" min="0" max="100" aria-label="比例"> %</span>
+      ${pays.map(p => { const at = sc.rows.find(r => r.t.id === p.after); const st = `<span class="num"><b>${nt(p.amount)}</b>${p.less ? `<small>已扣追減 ${nt(p.less)}</small>` : ''}</span><span><button class="pay-st ${p.paid ? 'paid' : ''}" data-paytoggle="${p.id}">${p.paid ? `已收款 ${p.paidAt ? md(p.paidAt) : ''}` : '未收款'}</button><button class="btn btn-ghost sm" data-payprint="${p.id}">請款單</button></span>`; if (p.co) return `<div class="tr"><span>${esc(p.name)}</span><span>追加</span><span>簽認後請款</span>${st}</div>`; return `<div class="tr" data-pay="${p.id}"><span><input class="pm-in" data-payf="name" value="${esc(p.name)}" aria-label="期別名稱"></span><span><input class="pm-in num" type="number" data-payf="pct" value="${p.pct}" min="0" max="100" aria-label="比例"> %</span>
         <span><select class="pm-in" data-payf="after"><option value="" ${!p.after ? 'selected' : ''}>簽約時</option>${pm.tasks.map(t => `<option value="${t.id}" ${p.after === t.id ? 'selected' : ''}>${esc(t.name)}完成</option>`).join('')}</select><small>${at ? `預計 ${md(at.end)}` : `預計 ${md(sc.start)}`}</small></span>
-        <span class="num"><b>${nt(p.amount)}</b></span><span><button class="pay-st ${p.paid ? 'paid' : ''}" data-paytoggle="${p.id}">${p.paid ? `已收款 ${p.paidAt ? md(p.paidAt) : ''}` : '未收款'}</button><button class="btn btn-ghost sm" data-payprint="${p.id}">請款單</button></span></div>`; }).join('')}
+        ${st}</div>`; }).join('')}
     </div>
-    ${pays.reduce((a, p) => a + p.pct, 0) !== 100 ? `<p class="note" style="color:#B4561C">各期比例加總是 ${pays.reduce((a, p) => a + p.pct, 0)}%，請調整成 100%。</p>` : ''}
+    ${pctSum(pm) !== 100 ? `<p class="note" style="color:#B4561C">各期比例加總是 ${pctSum(pm)}%，請調整成 100%。</p>` : ''}${bill.refund ? `<p class="note" style="color:#B4561C">各期都已收款，追減款 ${nt(bill.refund)} 需要退給屋主。</p>` : ''}
     ${ro ? '' : '<div class="row-btns" style="margin-top:10px"><button class="btn" data-pm="addPay">新增請款期別</button></div>'}`;
-  if (ro) $$('#pmIn input, #pmIn select').forEach(i => { i.disabled = true; });
+  if (ro) $$('#pmIn input, #pmIn select').forEach(i => { i.disabled = true; }); checkCos();
 }
+const billNow = () => billing(P.pm.pays, P.deal ? P.deal.total : pmTotal(), P.deal?.cos);
 function pmTaskHtml(t, ro) {
   const others = P.pm.tasks.filter(o => o.id !== t.id);
   return `<div class="g-detail"><div class="fields">
@@ -2606,7 +2895,7 @@ $('#pmPage').addEventListener('click', async e => {
   if (k === 'addTask') { const last = P.pm.tasks.at(-1); pmEdit(() => { const t = { id: uid(), name: '新工項', days: 2, after: last ? [last.id] : [], crew: '', phone: '', done: false, checks: [] }; P.pm.tasks.push(t); pmOpen = t.id; }); return; }
   if (k === 'addPay') { pmEdit(() => P.pm.pays.push({ id: uid(), name: '新期別', pct: 0, after: '', paid: false })); return; }
   if (b.dataset.pmopen) { pmOpen = pmOpen === b.dataset.pmopen ? null : b.dataset.pmopen; renderPm(); return; }
-  if (b.dataset.paytoggle) { const p = P.pm.pays.find(q => q.id === b.dataset.paytoggle); pmEdit(() => { p.paid = !p.paid; p.paidAt = p.paid ? fromDate(new Date()) : undefined; }); return; }
+  if (b.dataset.paytoggle) { const id = b.dataset.paytoggle, p = P.pm.pays.find(q => q.id === id) || P.deal?.cos.find(q => q.id === id), row = billNow().rows.find(q => q.id === id); pmEdit(() => { p.paid = !p.paid; p.paidAt = p.paid ? fromDate(new Date()) : undefined; p.paidAmt = p.paid ? row.amount : undefined; }); return; }
   if (b.dataset.payprint) { printPay(b.dataset.payprint); return; }
   const t = P.pm?.tasks.find(x => x.id === pmOpen); if (!t) return;
   if (k === 'addCheck') { const v = $('#newCheck').value.trim(); if (!v) return; pmEdit(() => t.checks.push({ id: uid(), text: v, ok: false })); return; }
@@ -2638,14 +2927,14 @@ $('#pmPhoto').addEventListener('change', async e => {
 });
 async function printPay(id) {
   await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js'); await document.fonts?.ready;
-  const total = pmTotal(), pays = payments(P.pm, total), i = pays.findIndex(p => p.id === id), p = pays[i]; if (!p) return;
+  const bill = billNow(), total = bill.total, pays = bill.rows, i = pays.findIndex(p => p.id === id), p = pays[i]; if (!p) return;
   const paper = 'a4', pg = newPage(paper), a = drawFrame(pg, { title: `請款單 第 ${i + 1} 期`, no: `PAY-${String(i + 1).padStart(2, '0')}`, scale: '無', page: 1, total: 1 }), g = pg.g, m = v => v * PD;
   const paidBefore = pays.slice(0, i).filter(q => q.paid).reduce((s, q) => s + q.amount, 0), sc = schedule(P.pm, !!P.pm.sundays), at = sc.rows.find(r => r.t.id === p.after);
   const line2 = (y, l, v, big) => { g.fillStyle = '#6B6B62'; g.font = `400 ${m(3.4)}px ${FONT}`; g.textBaseline = 'alphabetic'; g.fillText(l, m(a.ax + 10), m(y)); g.fillStyle = '#23241F'; g.font = `${big ? 700 : 500} ${m(big ? 6 : 3.8)}px ${FONT}`; g.textAlign = 'right'; g.fillText(v, m(a.ax + a.aw - 10), m(y)); g.textAlign = 'left'; g.strokeStyle = '#DEDDD3'; g.lineWidth = m(.2); g.beginPath(); g.moveTo(m(a.ax + 10), m(y + 3)); g.lineTo(m(a.ax + a.aw - 10), m(y + 3)); g.stroke(); };
   g.fillStyle = '#23241F'; g.font = `700 ${m(8)}px ${FONT}`; g.textBaseline = 'alphabetic'; g.fillText('請款單', m(a.ax + 10), m(a.ay + 22));
   g.font = `400 ${m(3.4)}px ${FONT}`; g.fillStyle = '#47483F'; g.fillText(`${P.name}（${P.code}）　開立日期 ${today()}`, m(a.ax + 10), m(a.ay + 32));
   let y = a.ay + 50;
-  for (const [l, v, big] of [['請款期別', `第 ${i + 1} 期：${p.name}`], ['請款條件', at ? `${at.t.name}完成（預計 ${at.end}）` : '簽約時'], ['工程總價（含管理費與稅）', nt(total)], ['本期比例', `${p.pct}%`], ['前期已收款', nt(paidBefore)], ['本期請款金額', nt(p.amount), true]]) { line2(y, l, v, big); y += big ? 16 : 12; }
+  for (const [l, v, big] of [['請款期別', `第 ${i + 1} 期：${p.name}`], ['請款條件', p.co ? `變更單 ${p.co} 已簽認` : at ? `${at.t.name}完成（預計 ${at.end}）` : '簽約時'], [P.deal?.cos.length ? '目前總價（合約加已簽變更）' : '工程總價（含管理費與稅）', nt(total)], p.co ? ['合約金額', nt(P.deal.total)] : ['本期比例', `合約 ${p.pct}%${p.less ? `，已扣追減 ${nt(p.less)}` : ''}`], ['前期已收款', nt(paidBefore)], ['本期請款金額', nt(p.amount), true]]) { line2(y, l, v, big); y += big ? 16 : 12; }
   g.fillStyle = '#47483F'; g.font = `400 ${m(3)}px ${FONT}`; ['請於收到請款單後 7 日內付款。', '付款資訊與發票開立方式請依合約約定。'].forEach((t2, k) => g.fillText(t2, m(a.ax + 10), m(y + 8 + k * 6)));
   const doc = new window.jspdf.jsPDF({ orientation: 'landscape', unit: 'mm', format: paper, compress: true }), [w, h] = PAPER[paper];
   doc.addImage(pg.c.toDataURL('image/jpeg', .92), 'JPEG', 0, 0, w, h, undefined, 'FAST'); doc.save(`${P.code}-請款單-第${i + 1}期.pdf`);
@@ -3101,9 +3390,9 @@ $('#verPage').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.id === 'saveVer') {
     const d = new Date(), date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    VERS.push({ code: P.code, date, note: $('#verNote').value.trim(), data: clone(P) }); if (cloud.ready) { const v = VERS[VERS.length - 1]; cloud.mod.setDoc(cloud.mod.doc(cloud.fs, 'projects', cloud.pid, 'versions', 'v' + Date.now() + uid()), { code: v.code, date: v.date, note: v.note || '', data: JSON.stringify(v.data), ts: Date.now() }); } commit(); P.code = nextVer(P.code); changed(); renderVer(); flash(`已儲存 ${VERS[VERS.length - 1].code}`);
+    const { deal, pm, ...design } = P; VERS.push({ code: P.code, date, note: $('#verNote').value.trim(), data: clone(design) }); if (cloud.ready) { const v = VERS[VERS.length - 1]; cloud.mod.setDoc(cloud.mod.doc(cloud.fs, 'projects', cloud.pid, 'versions', 'v' + Date.now() + uid()), { code: v.code, date: v.date, note: v.note || '', data: JSON.stringify(v.data), ts: Date.now() }); } commit(); P.code = nextVer(P.code); changed(); renderVer(); flash(`已儲存 ${VERS[VERS.length - 1].code}`);
   }
-  if (b.dataset.restore) { const v = VERS[+b.dataset.restore]; if (!v || !confirm(`還原到 ${v.code}？目前的編輯可以用「復原」找回。`)) return; commit(); const code = P.code; P = toProject(clone(v.data)); P.code = code; bindSheet(); sel = null; changed(); fit(); renderVer(); }
+  if (b.dataset.restore) { const v = VERS[+b.dataset.restore]; if (!v || !confirm(`還原到 ${v.code}？目前的編輯可以用「復原」找回。`)) return; commit(); const { code, lid, at, pm, deal } = P; P = toProject(clone(v.data)); Object.assign(P, { code, lid, at, edited: true, pm: pm ?? P.pm, deal }); bindSheet(); sel = null; changed(); fit(); renderVer(); }
 });
 
 /* ============ export ============ */
@@ -3309,7 +3598,7 @@ function renderEst() {
     ? `<div class="et custom" data-key="${l.key}"><button class="ck icon-btn" data-est="delx" aria-label="刪除這個工項">${IC.close}</button><span class="nm-c"><input class="nm" data-xf="name" value="${esc(l.x.name)}" placeholder="工項名稱，例如拆除工程" aria-label="工項名稱"></span><span class="q"><input class="qty" type="number" inputmode="decimal" data-xf="qty" value="${esc(l.x.qty)}" aria-label="數量"></span><span class="u"><input class="nm" data-xf="unit" value="${esc(l.x.unit)}" aria-label="單位"></span><span class="pr"><input class="price" type="number" inputmode="numeric" data-xf="price" value="${esc(l.x.price)}" aria-label="單價"></span><span class="st">${nt(e.val(l))}</span></div>`
     : `<div class="et ${l.off ? 'off' : ''}" data-key="${l.key}"><label class="ck"><input type="checkbox" data-est="on" ${l.off ? '' : 'checked'} aria-label="${esc(l.name)} 列入估價"></label><span class="nm-c">${esc(l.name)}${l.note ? `<small>${esc(l.note)}</small>` : ''}</span><span class="q">${fq(l.qty)}<span class="u-m"> ${l.unit}</span></span><span class="u">${l.unit}</span><span class="pr"><input class="price" type="number" inputmode="numeric" data-est="price" value="${l.price}" aria-label="${esc(l.name)} 單價"></span><span class="st sub-t">${nt(l.qty * l.price)}</span></div>`;
   $('#estIn').innerHTML = `<h1>估價單</h1><p class="lede">工程數量由 ${esc(S.no)} ${esc(S.title)} 自動計算：地坪與天花依空間面積，油漆扣除門窗開口，系統櫃以台尺（30.3 cm）計價。單價可以直接修改，取消勾選的項目不列入總價。</p>
-    <div class="doc-tools no-print">${P.sheets.length > 1 ? `<select class="search sheet-sel" id="estSheet" aria-label="選擇圖面">${P.sheets.map(x => `<option value="${x.id}" ${x.id === S.id ? 'selected' : ''}>${esc(x.no)} ${esc(x.title)}</option>`).join('')}</select>` : ''}<button class="btn" id="estCsv">匯出 CSV</button><button class="btn" id="estPrint">列印或存成 PDF</button></div>
+    <div class="doc-tools no-print">${P.sheets.length > 1 ? `<select class="search sheet-sel" id="estSheet" aria-label="選擇圖面">${P.sheets.map(x => `<option value="${x.id}" ${x.id === S.id ? 'selected' : ''}>${esc(x.no)} ${esc(x.title)}</option>`).join('')}</select>` : ''}<button class="btn" id="estCsv">匯出 CSV</button><button class="btn" id="estPrint">列印或存成 PDF</button><button class="btn ${P.deal ? '' : 'btn-primary'}" id="estDeal">${P.deal ? '查看合約與變更' : '簽約後鎖定合約版'}</button></div>
     <div class="est-sum"><div class="est-total"><small>${esc(P.code)} ${esc(P.name)}，${esc(S.no)} ${esc(S.title)}</small><b>${nt(e.total)}</b><span>含工程管理費與營業稅${area ? `，室內 ${area.toFixed(1)} 坪，平均每坪 ${nt(e.total / area)}` : ''}</span></div>
       <div class="est-cats">${cats.map(x => `<div class="est-cat"><span>${x.c}</span><span class="bar"><i style="width:${(x.v / max * 100).toFixed(1)}%"></i></span><b>${nt(x.v)}</b></div>`).join('') || '<p class="crumb" style="margin:6px 0">圖面還沒有可計算的工項。</p>'}</div></div>
     <div class="table"><div class="et head"><span></span><span>工項</span><span class="q">數量</span><span class="u">單位</span><span class="pr">單價</span><span class="st">小計</span></div>
@@ -3337,6 +3626,7 @@ $('#estPage').addEventListener('change', e => {
 $('#estPage').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.id === 'estPrint') window.print();
+  if (b.id === 'estDeal') { setTab('pm'); $('#pmPage').scrollTop = 0; if (!P.deal && !readOnly()) openLock(); }
   if (b.id === 'estCsv') exportEstCSV();
   if (b.dataset.est === 'addx') { commit(); S.extras = S.extras || []; const x = { id: uid(), name: '', qty: 1, unit: '式', price: 0 }; S.extras.push(x); changed(); $(`#estPage [data-key="x.${x.id}"] [data-xf="name"]`)?.focus(); }
   if (b.dataset.est === 'delx') { const key = b.closest('[data-key]').dataset.key; estEdit(() => { S.extras = (S.extras || []).filter(v => 'x.' + v.id !== key); }); }
@@ -3675,7 +3965,7 @@ const FB_CONFIG = { apiKey: 'AIzaSyB4JtHtKwcCtYi153npzQ1DNHKHZTW_ows', authDomai
 const FBV = '10.14.1';
 const COLS = FIELDS.filter(f => f !== 'comments');
 const META = ['no', 'title', 'bg', 'locks', 'estOff', 'extras', 'level', 'cad'];
-const ROOTF = ['name', 'code', 'prices', 'feePct', 'tax', 'mats', 'pm'];
+const ROOTF = ['name', 'code', 'prices', 'feePct', 'tax', 'mats', 'pm', 'deal'];
 const PEER_COLORS = ['#C2571A', '#2F62B0', '#7646B3', '#B83A6B', '#2E7D5B', '#8A6A10'];
 function getMe() {
   let m = {}, cid; try { m = JSON.parse(localStorage.getItem('zhugao.me') || '{}'); } catch (e) { /* ignore */ }
@@ -3753,7 +4043,7 @@ function encSheet(sh) {
 const orderBy = (list, ord) => { if (!ord) return list; const ix = new Map(ord.map((id, i) => [id, i])); return list.sort((p, q) => (ix.get(p.id) ?? 1e9) - (ix.get(q.id) ?? 1e9)); };
 function decode() {
   const r = cloud.rootDoc; if (!r || !cloud.sheetDocs) return null;
-  const pj = { name: r.name || '未命名專案', code: r.code || 'C01', prices: r.prices ? JSON.parse(r.prices) : null, feePct: r.feePct ?? null, tax: r.tax ?? null, mats: r.mats ? JSON.parse(r.mats) : null, pm: r.pm ? JSON.parse(r.pm) : null, sheets: [] };
+  const pj = { name: r.name || '未命名專案', code: r.code || 'C01', prices: r.prices ? JSON.parse(r.prices) : null, feePct: r.feePct ?? null, tax: r.tax ?? null, mats: r.mats ? JSON.parse(r.mats) : null, pm: r.pm ? JSON.parse(r.pm) : null, deal: r.deal ? JSON.parse(r.deal) : null, sheets: [] };
   for (const d of cloud.sheetDocs) {
     const sh = { id: d.id };
     for (const k of META) { let v = null; try { v = d['m_' + k] != null ? JSON.parse(d['m_' + k]) : null; } catch (e) { /* ignore */ } if (v != null) sh[k] = v; }
@@ -3778,7 +4068,7 @@ function flushOps(ops) {
   const sref = id => doc(fs, 'projects', cloud.pid, 'sheets', id), rootUp = {}, sheetUp = {}, su = sid => (sheetUp[sid] = sheetUp[sid] || {});
   const whole = new Set(ops.filter(o => o.t === 'sheetAdd' || o.t === 'sheetDel').map(o => o.sid || o.sh.id));
   for (const op of ops) {
-    if (op.t === 'root') rootUp[op.k] = ['prices', 'mats', 'pm'].includes(op.k) ? JSON.stringify(op.v) : op.v;
+    if (op.t === 'root') rootUp[op.k] = ['prices', 'mats', 'pm', 'deal'].includes(op.k) ? JSON.stringify(op.v) : op.v;
     else if (op.t === 'sheetAdd') b.set(sref(op.sh.id), encSheet(op.sh));
     else if (op.t === 'sheetDel') b.delete(sref(op.sid));
     else if (whole.has(op.sid)) continue;
@@ -3833,7 +4123,7 @@ function onRemote() {
   if (mine.size) scheduleFlush();
   setCloudStatus();
 }
-function refImgs(pj = P) { return [...new Set([...(pj.mats || []).map(m => m.img), ...(pj.pm?.tasks || []).flatMap(t => (t.checks || []).map(c => c.photo)), ...(pj.deal?.cos || []).flatMap(c => [c.sign?.img, c.plan]), ...pj.sheets.flatMap(x => [x.bg?.img, x.cad?.id, ...(x.rooms || []).flatMap(r => (r.board || []).map(b => b.img))])].filter(Boolean))]; }
+function refImgs(pj = P) { return [...new Set([...(pj.mats || []).map(m => m.img), ...(pj.pm?.tasks || []).flatMap(t => (t.checks || []).map(c => c.photo)), ...(pj.deal?.cos || []).flatMap(c => [c.sign?.img, ...(c.plans || [])]), ...pj.sheets.flatMap(x => [x.bg?.img, x.cad?.id, ...(x.rooms || []).flatMap(r => (r.board || []).map(b => b.img))])].filter(Boolean))]; }
 function uploadImgs() {
   if (!cloud.ready) return;
   for (const id of refImgs()) {
@@ -4148,7 +4438,7 @@ function drawFrame(pg, info) {
   g.fillStyle = '#6B6B62'; g.font = `400 ${m(2.4)}px ${FONT}`; g.fillText('室內設計與施工圖', m(tx + 18), m(y0 + 11.5));
   g.lineWidth = m(.2); g.strokeStyle = '#23241F'; g.beginPath(); g.moveTo(m(tx), m(y0 + 20)); g.lineTo(m(x1), m(y0 + 20)); g.stroke();
   let y = y0 + 20;
-  for (const [lab, val, hh, big] of [['專案名稱', P.name, 15, true], ['專案代碼／版次', P.code, 11], ['圖名', info.title, 15, true], ['圖號', info.no, 11], ['比例', info.scale, 11], ['日期', today(), 11], ['頁次', `${info.page} / ${info.total}`, 11]]) { row(y, hh, lab, val, big); y += hh; }
+  for (const [lab, val, hh, big] of [['專案名稱', P.name, 15, true], ['專案代碼／版次', P.code, 11], ['圖名', info.title, 15, true], ['圖號', info.no, 11], ['比例', info.scale, 11], ['日期', info.date || today(), 11], ['頁次', `${info.page} / ${info.total}`, 11]]) { row(y, hh, lab, val, big); y += hh; }
   g.fillStyle = '#6B6B62'; g.font = `400 ${m(2.3)}px ${FONT}`; g.fillText('備註', m(tx + 3), m(y + 2));
   g.fillStyle = '#23241F'; g.font = `400 ${m(2.6)}px ${FONT}`;
   ['尺寸單位為 mm。', '施工前請現場實測確認，', '如有不符以現場為準。'].forEach((t, i) => g.fillText(t, m(tx + 3), m(y + 6 + i * 4)));
@@ -4170,12 +4460,12 @@ function scaleBar(pg, x, y, scale) {
 }
 function withSheet(sh, fn) {
   const keep = [S, sel, msel, C, VV, DPR, { ...L }, { ...ev }]; S = sh; sel = null; msel = [];
-  Object.assign(L, { dims: true, furn: true, mep: true, pipes: true, notes: true, grid: false, comments: false, lux: false, ceil: false, auto: false, circ: false, tiles: false, mepKinds: null });
+  Object.assign(L, { dims: true, furn: true, mep: true, pipes: true, notes: true, grid: false, comments: false, lux: false, ceil: false, auto: false, circ: false, tiles: false, rev: false, mepKinds: null });
   try { return fn(); } finally { [S, sel, msel, C, VV, DPR] = keep; Object.assign(L, keep[6]); Object.assign(ev, keep[7]); }
 }
 // ceiling plans keep walls, ceiling heights, lights and switch circuits, and leave out furniture and pipes
 const CEIL_VIEW = { furn: false, pipes: false, notes: false, ceil: true, circ: true, mepKinds: ['light', 'switch', 'ac'] };
-function planPage(sh, paper, info, ceilView, auto) {
+function planPage(sh, paper, info, ceilView, auto, extra) {
   const pg = newPage(paper), a = drawFrame(pg, info);
   withSheet(sh, () => {
     L.auto = !!auto; if (ceilView === 'tile') Object.assign(L, { furn: false, pipes: false, notes: false, mep: false, tiles: true }); else if (ceilView) Object.assign(L, CEIL_VIEW);
@@ -4183,7 +4473,7 @@ function planPage(sh, paper, info, ceilView, auto) {
     const sc = [30, 50, 75, 100, 150, 200, 300].find(need) || 400; info.scale = `1:${sc}`;
     const k = PD / sc, cw = a.aw * PD, ch = (a.ah - 14) * PD, off = document.createElement('canvas'); off.width = cw; off.height = ch;
     C = off.getContext('2d'); DPR = 1; VV = { s: k, x: cw / 2 - (b.x + b.w / 2) * k, y: ch / 2 - (b.y + b.h / 2) * k };
-    render(cw, ch, true); pg.g.drawImage(off, a.ax * PD, a.ay * PD);
+    render(cw, ch, true); extra?.(1 / k); pg.g.drawImage(off, a.ax * PD, a.ay * PD);
   });
   drawFrame(pg, info); caption(pg, a.ax + 2, a.ay + a.ah - 4, ceilView === 'tile' ? `${sh.no} 地坪分割圖` : ceilView ? `${sh.no} 天花平面圖` : `${sh.no} ${sh.title}`, info.scale); scaleBar(pg, a.ax + a.aw - 4 * (1000 / +info.scale.split(':')[1]) - 8, a.ay + a.ah - 8, +info.scale.split(':')[1]);
   return pg;
@@ -4314,22 +4604,27 @@ async function buildPdf(opts, progress) {
   if (opts.sec) sheets.forEach(sh => jobs.push(info => sectionPages(sh, opts.paper, info)));
   if (opts.tile) sheets.filter(sh => sh.rooms.some(r => r.tile)).forEach(sh => jobs.push(info => [planPage(sh, opts.paper, { ...info, title: `${sh.no} 地坪分割圖`, no: `${sh.no}-FL` }, 'tile', false)]));
   if (opts.detail) jobs.push(info => [detailPage(opts.paper, info)]);
+  const coSet = []; if (opts.co) for (const c of P.deal?.cos || []) coSet.push(...await coPages(c));
   if (opts.pm && P.pm) jobs.push(info => tablePages(opts.paper, { ...info, title: '工程進度表', no: 'PM-01', scale: '無' }, '工程進度表', ['工項', '工班', '開始', '完成', '工期（天）', '驗收'], [40, 34, 22, 22, 16, 30], pmRows()));
   if (opts.spec) jobs.push(info => tablePages(opts.paper, { ...info, title: '物件規格表', no: 'S-01', scale: '無' }, '物件規格表', ['編號', '項目', '空間', '尺寸 W×D×H', '離地', '材質／類型', '備註'], [14, 34, 22, 34, 12, 20, 44], specRows()));
   if (opts.renders) { const rs = await pdfRenders(); rs.forEach((r, i) => jobs.push(info => [renderPage(r, i, opts.paper, info)])); }
   if (opts.est) sheets.filter(sh => sh.walls.length).forEach((sh, i) => jobs.push(info => tablePages(opts.paper, { ...info, title: `估價單 ${sh.no}`, no: `Q-${String(i + 1).padStart(2, '0')}`, scale: '無' }, `估價單：${sh.no} ${sh.title}`, ['工項', '數量', '單位', '單價', '小計', '備註'], [60, 16, 12, 24, 28, 50], estRows(sh))));
   const pages = [];
   for (let i = 0; i < jobs.length; i++) { progress(`正在產生內容 ${i + 1} / ${jobs.length}`); await new Promise(r => setTimeout(r, 0)); pages.push(...jobs[i]({ page: 0, total: 0, title: '', no: '', scale: '' })); }
+  if (opts.paper === 'a4') pages.push(...coSet); else for (const q of coSet) { const pg = newPage(opts.paper); pg.g.drawImage(q.c, 0, 0, pg.c.width, pg.c.height); pages.push(pg); }
   if (!pages.length) throw new Error('empty');
-  // second pass is not needed for content; renumber the title blocks by redrawing page numbers
-  const [w, h] = PAPER[opts.paper], doc = new window.jspdf.jsPDF({ orientation: 'landscape', unit: 'mm', format: opts.paper, compress: true });
+  progress('正在儲存 PDF'); savePages(pages, opts.paper, `${P.code}-${P.name}-出圖.pdf`);
+  return pages.length;
+}
+// fills in the page numbers and saves
+function savePages(pages, paper, name) {
+  const [w, h] = PAPER[paper], doc = new window.jspdf.jsPDF({ orientation: 'landscape', unit: 'mm', format: paper, compress: true });
   pages.forEach((pg, i) => {
     const g = pg.g, m = v => v * PD, tx = w - 10 - 64, yy = 10 + 20 + 15 + 11 + 15 + 11 + 11 + 11;
     g.fillStyle = '#fff'; g.fillRect(m(tx + 1), m(yy + 5), m(62), m(5.6)); g.fillStyle = '#23241F'; g.font = `500 ${m(3.4)}px ${FONT}`; g.textBaseline = 'top'; g.fillText(`${i + 1} / ${pages.length}`, m(tx + 3), m(yy + 5.6));
-    if (i) doc.addPage(opts.paper, 'landscape'); doc.addImage(pg.c.toDataURL('image/jpeg', .9), 'JPEG', 0, 0, w, h, undefined, 'FAST');
+    if (i) doc.addPage(paper, 'landscape'); doc.addImage(pg.c.toDataURL('image/jpeg', .9), 'JPEG', 0, 0, w, h, undefined, 'FAST');
   });
-  progress('正在儲存 PDF'); doc.save(`${P.code}-${P.name}-出圖.pdf`);
-  return pages.length;
+  doc.save(name);
 }
 async function pdfRenders() {
   if (GAL.key !== galKey() || !GAL.list) { GAL.key = galKey(); await loadGallery(); }
@@ -4350,7 +4645,7 @@ function openPdfDlg() {
   $('#pdfBody').innerHTML = `<div class="dlg-in"><h2>輸出出圖套組</h2><p>把 ${n} 張圖面整理成一份 PDF，每頁都有圖框、比例尺與簽名欄，印出時選「實際大小」即符合標示比例。</p>
     <div class="f"><label for="firmIn">事務所或設計師名稱（顯示在圖框）</label><input id="firmIn" value="${esc(P.firm || '')}" placeholder="例如：森林室內設計" maxlength="24"></div>
     <h3>紙張</h3><div class="seg" role="group" aria-label="紙張"><button data-paper="a3" aria-pressed="${(P.paper || 'a3') === 'a3'}">A3 橫式</button><button data-paper="a4" aria-pressed="${P.paper === 'a4'}">A4 橫式</button></div>
-    <h3>內容</h3><div class="pdf-opts">${[['legend', '圖例與符號說明'], ['plan', '平面圖（含水電、標註）'], ['auto', '平面圖加上自動尺寸標註'], ['ceil', '天花平面圖（天花高度、燈具、開關迴路）'], ['elev', '立面圖（有櫃體或門窗的牆）'], ['cab', '系統櫃詳圖與板材裁切清單'], ['sec', '剖面圖（平面上畫的剖面線）'], ['tile', '地坪分割圖'], ['detail', '大樣圖（天花燈槽、地坪收邊）'], ['pm', '工程進度表'], ['renders', '效果圖（渲染相簿）'], ['spec', '物件規格表'], ['est', '估價單']].map(([k, l]) => `<label class="chk"><input type="checkbox" data-pdf="${k}" checked>${l}</label>`).join('')}</div>
+    <h3>內容</h3><div class="pdf-opts">${[['legend', '圖例與符號說明'], ['plan', '平面圖（含水電、標註）'], ['auto', '平面圖加上自動尺寸標註'], ['ceil', '天花平面圖（天花高度、燈具、開關迴路）'], ['elev', '立面圖（有櫃體或門窗的牆）'], ['cab', '系統櫃詳圖與板材裁切清單'], ['sec', '剖面圖（平面上畫的剖面線）'], ['tile', '地坪分割圖'], ['detail', '大樣圖（天花燈槽、地坪收邊）'], ['pm', '工程進度表'], ...(P.deal?.cos.length ? [['co', '已簽認的變更單']] : []), ['renders', '效果圖（渲染相簿）'], ['spec', '物件規格表'], ['est', '估價單']].map(([k, l]) => `<label class="chk"><input type="checkbox" data-pdf="${k}" checked>${l}</label>`).join('')}</div>
     <p class="note" id="pdfProg" aria-live="polite"></p>
     <div class="row-btns"><button class="btn btn-primary" id="pdfGo">產生 PDF</button><button class="btn" data-close>取消</button></div></div>`;
   if (!d.open) d.showModal();
@@ -4624,7 +4919,7 @@ async function createShare() {
   const btn = $('[data-sh="create"]'); if (btn) { btn.disabled = true; btn.textContent = '建立中…'; }
   try {
     const { doc, writeBatch, serverTimestamp } = cloud.mod, fs = cloud.fs, pid = randId(24), b = writeBatch(fs), me = cloud.user.uid;
-    b.set(doc(fs, 'projects', pid), { name: P.name, code: P.code, prices: JSON.stringify(P.prices ?? null), mats: JSON.stringify(P.mats ?? null), pm: JSON.stringify(P.pm ?? null), feePct: P.feePct ?? null, tax: P.tax ?? null, sheetOrder: P.sheets.map(s => s.id), ownerUid: me, ownerName: meName(), createdAt: serverTimestamp(), updatedAt: serverTimestamp(), lastEdit: { by: meName(), color: cloud.me.color, cid: cloud.me.id, what: '建立了共用專案', at: Date.now() } });
+    b.set(doc(fs, 'projects', pid), { name: P.name, code: P.code, prices: JSON.stringify(P.prices ?? null), mats: JSON.stringify(P.mats ?? null), pm: JSON.stringify(P.pm ?? null), deal: JSON.stringify(P.deal ?? null), feePct: P.feePct ?? null, tax: P.tax ?? null, sheetOrder: P.sheets.map(s => s.id), ownerUid: me, ownerName: meName(), createdAt: serverTimestamp(), updatedAt: serverTimestamp(), lastEdit: { by: meName(), color: cloud.me.color, cid: cloud.me.id, what: '建立了共用專案', at: Date.now() } });
     b.set(doc(fs, 'projects', pid, 'members', me), { role: 'owner', name: meName(), email: cloud.user.email || '', joinedAt: Date.now() });
     b.set(doc(fs, 'projects', pid, 'invites', randId(20)), { role: 'editor', revoked: false, createdAt: Date.now(), by: me });
     for (const sh of P.sheets) b.set(doc(fs, 'projects', pid, 'sheets', sh.id), encSheet(sh));

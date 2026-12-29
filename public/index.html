@@ -99,6 +99,7 @@
             <div class="lrow"><label class="chk"><input type="checkbox" data-layer="ceil">天花高度與燈槽</label></div>
             <div class="lrow"><label class="chk"><input type="checkbox" data-layer="tiles">地坪分割</label></div>
             <div class="lrow"><label class="chk"><input type="checkbox" data-layer="lux">照度分析</label></div>
+            <div class="lrow" id="revLyr" hidden><label class="chk"><input type="checkbox" data-layer="rev">合約後的變更（雲線）</label></div>
             <div class="lrow"><label class="chk"><input type="checkbox" data-layer="grid" checked>格線</label></div>
             <p class="lnote">鎖定的圖層無法選取或拖動，例如描水電圖時先鎖住牆體。</p>
           </div>
@@ -121,6 +122,7 @@
           <div class="opts" id="opts"></div>
           <div class="lib" id="lib" aria-label="家具庫"></div>
           <div class="hint" id="hint" aria-live="polite"></div>
+          <button class="deal-chip" id="dealChip" hidden title="查看合約後的變更"></button>
           <div class="focus-bar" id="focusBar" role="group" aria-label="專注模式"><button class="icon-btn" data-focus="exit" aria-label="離開專注模式" title="離開專注模式"><svg class="i" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button><button class="icon-btn" data-focus="undo" aria-label="復原"><svg class="i" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button><button class="icon-btn" data-focus="redo" aria-label="重做"><svg class="i" viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button></div>
           <div class="lux-legend" id="luxLegend" hidden><b>工作面照度（離地 75 cm）</b><div class="bar"></div><div class="ticks"><span>0</span><span>50</span><span>150</span><span>300</span><span>500</span><span>900 lx</span></div><small>直射估算，未計牆面遮擋</small></div>
           <div class="empty-plan" id="emptyPlan" hidden>
@@ -222,6 +224,7 @@
   <div class="row-btns" style="margin-top:18px;justify-content:flex-end"><button class="btn btn-ghost" value="cancel" formnovalidate>取消</button><button class="btn btn-primary" value="ok">加入並套用</button></div>
 </form></dialog>
 <input type="file" id="matFile" accept="image/*" hidden>
+<dialog class="dlg" id="dealDlg" aria-label="合約與變更單"><div id="dealBody"></div></dialog>
 <dialog class="dlg" id="acctDlg" aria-label="帳號"><div id="acctBody"></div></dialog>
 <dialog class="dlg" id="locDlg" aria-label="儲存位置"><div id="locBody"></div></dialog>
 <dialog class="dlg" id="shareDlg" aria-label="共用與協作"><div id="shareBody"></div></dialog>
