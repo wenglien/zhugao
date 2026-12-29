@@ -1,5 +1,6 @@
 import { DxfWriter, parseDxf, decodeDxf, wallsFromSegs } from './lib/dxf.js';
 import { defaultPlan, schedule, payments, fromDate, toDate } from './lib/pm.js';
+import { openStore, syncPlan } from './lib/store.js';
 /* ============ helpers ============ */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -227,17 +228,55 @@ let hist = [], fut = [];
 let sel = null, tool = 'select', mode = 'plan', tab = 'plan';
 const L = { dims: true, furn: true, mep: true, pipes: true, notes: true, grid: true, comments: true, lux: false, ceil: false, auto: false, circ: true, tiles: false, mepKinds: null };
 const opt = { fx: 'down', wallT: 120, door: 900, win: 1500, furn: 'sofa', mep: 'outlet', pipe: 'cold', pen: '#BC3A3A', penW: 3, textStyle: 'plain', textSize: 170 };
+// DB is the on-device database, PROJS its list of projects in memory. localStorage keeps only the project being edited, as a fast copy that survives closing the page mid-save
+let DB = null, PROJS = [], imgSaved = new Set(), lastSaved = '', lastAt = 0, twin = null, saveBad = false;
+const LIBK = 'zhugao.library', TAB = uid(), chan = 'BroadcastChannel' in window ? new BroadcastChannel('zhugao') : null;
 function load() {
   try {
-    const s = localStorage.getItem(KEY);
-    if (s) { P = toProject(JSON.parse(s)); VERS = JSON.parse(localStorage.getItem(KEY + '.v') || '[]'); bindSheet(); return; }
+    const s = localStorage.getItem(KEY), last = localStorage.getItem(KEY + '.last'); let pj = null, vers = null;
+    if (s) { try { pj = toProject(JSON.parse(s)); vers = JSON.parse(localStorage.getItem(KEY + '.v') || '[]'); } catch (e) { console.error(e); pj = null; } }
+    const r = PROJS.find(x => x.lid === (last || pj?.lid));
+    if (r && (!pj || pj.lid !== r.lid || (r.at || 0) > (pj.at || 0))) { try { pj = toProject(JSON.parse(r.data)); vers = JSON.parse(r.vers || '[]'); } catch (e) { console.error(e); } }
+    if (pj) { P = pj; VERS = vers || []; bindSheet(); lastSaved = JSON.stringify(P) + JSON.stringify(VERS); lastAt = P.at; return; }
   } catch (e) { /* storage unavailable */ }
-  P = sampleProject(); VERS = [makePrev(P)]; bindSheet();
+  P = sampleProject(); VERS = [makePrev(P)]; bindSheet(); lastSaved = '';
+}
+// opens the database and moves over what older versions kept in localStorage; the old copy goes only after the new one has committed
+async function openDevice() {
+  DB = await openStore();
+  const old = (() => { try { return JSON.parse(localStorage.getItem(LIBK) || '[]'); } catch (e) { return []; } })();
+  if (!DB) { PROJS = old; try { IMGS = JSON.parse(localStorage.getItem(IMG_KEY) || '{}'); } catch (e) { IMGS = {}; } return; }
+  try {
+    PROJS = await DB.projects();
+    const add = old.filter(o => o.lid && !PROJS.some(x => x.lid === o.lid && (x.at || 0) >= (o.at || 0)));
+    if (add.length) { await DB.putProjects(add); PROJS = await DB.projects(); }
+    localStorage.removeItem(LIBK);
+    const im = JSON.parse(localStorage.getItem(IMG_KEY) || '{}'); if (Object.keys(im).length) await DB.putImgs(im); localStorage.removeItem(IMG_KEY);
+  } catch (e) { console.error(e); if (!PROJS.length) PROJS = old; }
 }
 let saveT;
-function save() { if (cloud.pid) return; clearTimeout(saveT); scheduleBackup(); saveT = setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(P)); localStorage.setItem(KEY + '.v', JSON.stringify(VERS)); } catch (e) { /* ignore */ } }, 300); updLoc(); }
+function save() { if (cloud.pid) return; clearTimeout(saveT); scheduleBackup(); saveT = setTimeout(saveNow, 300); updLoc(); }
+function record() { return { lid: P.lid, name: P.name, code: P.code, at: P.at || Date.now(), sheets: P.sheets.length, data: JSON.stringify(P), vers: JSON.stringify(VERS) }; }
+async function saveNow() {
+  clearTimeout(saveT); saveT = null; if (cloud.pid || twin) return true;
+  if (P.edited && !P.lid) P.lid = uid(); if (P.edited && !P.at) P.at = Date.now();
+  let r = record(), sig = r.data + r.vers; if (sig === lastSaved) return true;
+  // small settings change without a new undo step; they still need a new time so other devices see them as newer
+  if (P.edited && lastSaved && P.at === lastAt) { P.at = Date.now(); r = record(); sig = r.data + r.vers; }
+  let quick = true; try { localStorage.setItem(KEY, r.data); localStorage.setItem(KEY + '.v', r.vers); if (P.lid) localStorage.setItem(KEY + '.last', P.lid); }
+  catch (e) { quick = false; try { localStorage.removeItem(KEY); localStorage.removeItem(KEY + '.v'); if (P.lid) localStorage.setItem(KEY + '.last', P.lid); } catch (er) { /* ignore */ } }
+  let ok = quick;
+  if (P.edited) {
+    PROJS = [r, ...PROJS.filter(x => x.lid !== r.lid)];
+    if (DB) { try { await DB.putProjects([r]); ok = true; chan?.postMessage({ t: 'saved', lid: r.lid, tab: TAB }); } catch (e) { console.error(e); } }
+    else { try { localStorage.setItem(LIBK, JSON.stringify(PROJS)); } catch (e) { ok = false; } }
+  }
+  if (ok) { lastSaved = sig; lastAt = r.at; }
+  if (saveBad !== !ok) { saveBad = !ok; updLoc(); }
+  return ok;
+}
 const histSnap = () => ({ j: JSON.stringify(P), r: cloud.ops.length });
-function commit() { P.edited = true; P.at = Date.now(); hist.push(histSnap()); if (hist.length > 150) hist.shift(); fut.length = 0; updUndo(); }
+function commit() { if (!P.edited) navigator.storage?.persist?.().catch(() => {}); P.edited = true; P.at = Date.now(); hist.push(histSnap()); if (hist.length > 150) hist.shift(); fut.length = 0; updUndo(); }
 function restoreSnap(e) {
   const cm = new Map(P.sheets.map(x => [x.id, x.comments])); P = JSON.parse(e.j);
   if (e.r < cloud.ops.length) applyOps(P, cloud.ops.slice(e.r));
@@ -3088,7 +3127,7 @@ document.addEventListener('click', e => { if (!e.target.closest('.menu-wrap')) {
 $('#exportMenu').addEventListener('click', e => {
   const b = e.target.closest('[data-exp]'); if (!b) return; $('#exportMenu').classList.remove('open'); const k = b.dataset.exp;
   if (k === 'plan') exportPlan(); if (k === 'render') exportRender(); if (k === 'csv') exportCSV(); if (k === 'dxf') exportDxf();
-  if (k === 'json') download(URL.createObjectURL(new Blob([JSON.stringify({ project: P, versions: VERS, images: IMGS }, null, 1)], { type: 'application/json' })), `${P.code}-${P.name}.json`);
+  if (k === 'json') download(URL.createObjectURL(new Blob([JSON.stringify({ project: P, versions: VERS, images: Object.fromEntries(allRefs(P, VERS).filter(id => IMGS[id]).map(id => [id, IMGS[id]])) }, null, 1)], { type: 'application/json' })), `${P.code}-${P.name}.json`);
   if (k === 'open' || k === 'scan') $('#fileIn').click();
   if (k === 'pdf') openPdfDlg();
   if (k === 'pt') openPt();
@@ -3097,7 +3136,7 @@ $('#exportMenu').addEventListener('click', e => {
 });
 $('#fileIn').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
-  try { const j = JSON.parse(await f.text()); if (j && j.format === 'zhugao-scan') { e.target.value = ''; importScan(j); return; } const p = j.project || j; if (!Array.isArray(p.walls) && !Array.isArray(p.sheets)) throw new Error('bad'); commit(); if (j.images) { Object.assign(IMGS, j.images); saveImgs(); } P = toProject(p); bindSheet(); VERS = j.versions || []; sel = null; changed(); fit(); }
+  try { const j = JSON.parse(await f.text()); if (j && j.format === 'zhugao-scan') { e.target.value = ''; importScan(j); return; } const p = j.project || j; if (!Array.isArray(p.walls) && !Array.isArray(p.sheets)) throw new Error('bad'); commit(); if (j.images) { Object.assign(IMGS, j.images); saveImgs(); } P = toProject(p); P.lid = uid(); P.edited = true; P.at = Date.now(); bindSheet(); VERS = j.versions || []; sel = null; changed(); fit(); }
   catch { alert('無法開啟這個檔案。請選擇由「儲存專案檔」匯出的 JSON 檔。'); }
   e.target.value = '';
 });
@@ -3105,12 +3144,22 @@ $('#fileIn').addEventListener('change', async e => {
 /* ============ background tracing ============ */
 const IMG_KEY = KEY + '.img';
 let IMGS = {}; const imgEl = {};
-function loadImgs() {
-  try { IMGS = JSON.parse(localStorage.getItem(IMG_KEY) || '{}'); } catch (e) { IMGS = {}; }
-  const used = new Set([P, ...VERS.map(v => v.data)].flatMap(pj => toProject(clone(pj)).sheets.flatMap(x => [x.bg?.img, ...x.rooms.flatMap(r => (r.board || []).map(b => b.img))])).filter(Boolean));
-  for (const k of Object.keys(IMGS)) if (!used.has(k)) delete IMGS[k];
+const allRefs = (pj, vers) => [...new Set([pj, ...(vers || []).map(v => v.data)].flatMap(x => refImgs(toProject(x))))];
+// brings the pictures the open project uses into memory
+async function loadImgs() {
+  if (!DB) return; const ids = allRefs(P, VERS).filter(id => !IMGS[id]); if (!ids.length) return;
+  try { const got = await DB.imgs(ids); if (!Object.keys(got).length) return; Object.assign(IMGS, got); Object.keys(got).forEach(id => imgSaved.add(id)); }
+  catch (e) { console.error(e); return; }
+  draw(); dirty3d = true; if (tab === 'pm') renderPm(); if (tab === 'home') renderHome(); renderInspector();
 }
-function saveImgs() { try { localStorage.setItem(IMG_KEY, JSON.stringify(IMGS)); return true; } catch (e) { return false; } }
+function saveImgs() {
+  if (!DB) { try { localStorage.setItem(IMG_KEY, JSON.stringify(IMGS)); return true; } catch (e) { return false; } }
+  const add = Object.fromEntries(Object.entries(IMGS).filter(([id]) => !imgSaved.has(id))); if (!Object.keys(add).length) return true;
+  Object.keys(add).forEach(id => imgSaved.add(id));
+  DB.putImgs(add).catch(e => { console.error(e); Object.keys(add).forEach(id => imgSaved.delete(id)); alert('這台裝置的空間不足，剛加入的照片沒有存下來。請先釋出空間，再重新加入一次。'); });
+  return true;
+}
+async function imgData(id) { if (IMGS[id]) return IMGS[id]; if (!DB) return null; try { return (await DB.imgs([id]))[id] || null; } catch (e) { return null; } }
 function bgImage(id) {
   if (!id || !IMGS[id]) return null;
   if (!imgEl[id]) { const im = new Image(); im.onload = () => { draw(); }; im.src = IMGS[id]; imgEl[id] = im; }
@@ -3784,7 +3833,7 @@ function onRemote() {
   if (mine.size) scheduleFlush();
   setCloudStatus();
 }
-function refImgs(pj = P) { return [...new Set([...(pj.mats || []).map(m => m.img), ...(pj.pm?.tasks || []).flatMap(t => t.checks.map(c => c.photo)), ...pj.sheets.flatMap(x => [x.bg?.img, x.cad?.id, ...x.rooms.flatMap(r => (r.board || []).map(b => b.img))])].filter(Boolean))]; }
+function refImgs(pj = P) { return [...new Set([...(pj.mats || []).map(m => m.img), ...(pj.pm?.tasks || []).flatMap(t => (t.checks || []).map(c => c.photo)), ...(pj.deal?.cos || []).flatMap(c => [c.sign?.img, c.plan]), ...pj.sheets.flatMap(x => [x.bg?.img, x.cad?.id, ...(x.rooms || []).flatMap(r => (r.board || []).map(b => b.img))])].filter(Boolean))]; }
 function uploadImgs() {
   if (!cloud.ready) return;
   for (const id of refImgs()) {
@@ -3822,8 +3871,8 @@ function openShare(kind) { renderShare(kind); const d = $('#shareDlg'); if (!d.o
 function saveMe() { const v = ($('#meName')?.value || '').trim(); cloud.me.name = v || '訪客'; try { localStorage.setItem('zhugao.me', JSON.stringify({ name: cloud.me.name, color: cloud.me.color })); } catch (e) { /* ignore */ } presencePing(true); if (cloud.pid && cloud.user) cloud.mod.updateDoc(cloud.mod.doc(cloud.fs, 'projects', cloud.pid, 'members', cloud.user.uid), { name: cloud.me.name }).catch(() => {}); }
 $('#shareBtn').onclick = () => openShare();
 $('#shareDlg').addEventListener('close', () => { if (cloud.pid && !cloud.me.name) saveMe(); });
-addEventListener('pagehide', () => { flushNow(); if (!cloud.pid) backupAll(); if (cloud.pid && cloud.fs && cloud.user) cloud.mod.deleteDoc(cloud.mod.doc(cloud.fs, 'projects', cloud.pid, 'presence', cloud.user.uid)).catch(() => {}); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) { flushNow(); if (!cloud.pid && bk.timer) backupAll(); } else presencePing(true); });
+addEventListener('pagehide', () => { flushNow(); if (!cloud.pid) { saveNow(); backupAll(); } if (cloud.pid && cloud.fs && cloud.user) cloud.mod.deleteDoc(cloud.mod.doc(cloud.fs, 'projects', cloud.pid, 'presence', cloud.user.uid)).catch(() => {}); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { flushNow(); if (!cloud.pid) { saveNow(); if (bk.timer) backupAll(); } } else presencePing(true); });
 addEventListener('online', () => { setCloudStatus(); if (realUser() && !cloud.pid) backupAll(); }); addEventListener('offline', setCloudStatus);
 $('#insp').addEventListener('focusout', () => setTimeout(afterBusy, 0));
 $('#estPage').addEventListener('focusout', () => setTimeout(afterBusy, 0));
@@ -3871,21 +3920,36 @@ function handleComment(b) {
 $('#insp').addEventListener('keydown', e => { if (e.target.matches('[data-ctext]') && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); $('#insp [data-cact="send"], #insp [data-cact="reply"]')?.click(); } });
 
 /* ============ home page & local project library ============ */
-const LIBK = 'zhugao.library';
-function libRead() { try { return JSON.parse(localStorage.getItem(LIBK) || '[]'); } catch (e) { return []; } }
-function libWrite(l) { try { localStorage.setItem(LIBK, JSON.stringify(l)); scheduleBackup(); return true; } catch (e) { alert('瀏覽器的儲存空間不足。請先在編輯頁用「匯出 → 儲存專案檔」備份，再刪除不需要的專案。'); return false; } }
+const libRead = () => PROJS;
+async function libDel(lid) {
+  const gone = PROJS.find(x => x.lid === lid); PROJS = PROJS.filter(x => x.lid !== lid);
+  if (!DB) { try { localStorage.setItem(LIBK, JSON.stringify(PROJS)); } catch (e) { /* ignore */ } return; }
+  try {
+    await DB.delProject(lid); chan?.postMessage({ t: 'saved', lid, tab: TAB }); if (!gone) return;
+    // its photos go too, unless another project still uses them
+    const refs = r => { try { return allRefs(JSON.parse(r.data), JSON.parse(r.vers || '[]')); } catch (e) { return null; } }, mine = refs(gone), others = PROJS.map(refs); if (!mine || others.includes(null)) return;
+    const keep = new Set([...others.flat(), ...allRefs(P, VERS)]), del = mine.filter(id => !keep.has(id)); if (del.length) await DB.delImgs(del); del.forEach(id => imgSaved.delete(id));
+  } catch (e) { console.error(e); }
+}
+// the open project is already in the library after every save, so leaving it only needs the last edits written
 function archiveCurrent() {
   if (cloud.pid || !P.edited) return true;
-  P.lid = P.lid || uid();
-  const l = libRead().filter(x => x.lid !== P.lid);
-  l.unshift({ lid: P.lid, name: P.name, code: P.code, at: P.at || Date.now(), sheets: P.sheets.length, data: JSON.stringify(P), vers: JSON.stringify(VERS) });
-  return libWrite(l.slice(0, 24));
+  if (twin) return confirm('這個專案在另一個分頁有較新的內容，這裡還沒存的修改會放棄。要繼續嗎？');
+  saveNow(); if (!saveBad) return true;
+  return confirm('這台裝置存不下目前的專案。建議先取消，用「匯出 → 儲存專案檔」備份。仍要離開嗎？');
 }
 function useProject(pj, vers) {
-  P = pj; P.lid = P.lid || uid(); VERS = vers || []; bindSheet();
-  hist.length = 0; fut.length = 0; sel = null; msel = []; T.vi = -1; dirty3d = true;
-  try { localStorage.setItem(KEY, JSON.stringify(P)); localStorage.setItem(KEY + '.v', JSON.stringify(VERS)); } catch (e) { /* ignore */ }
+  P = pj; P.lid = P.lid || uid(); VERS = vers || []; bindSheet(); twin = null; lastSaved = '';
+  hist.length = 0; fut.length = 0; sel = null; msel = []; T.vi = -1; dirty3d = true; pmOpen = null;
+  saveNow(); loadImgs();
 }
+// another tab saved a project: refresh the list, and stop saving here if it is the one open in this tab
+if (chan) chan.onmessage = async e => {
+  const { t, lid, tab: from } = e.data || {}; if (t !== 'saved' || from === TAB || !DB) return;
+  const r = await DB.project(lid).catch(() => null); PROJS = PROJS.filter(x => x.lid !== lid); if (r) PROJS.unshift(r);
+  if (r && !cloud.pid && P.lid === lid && r.data !== JSON.stringify(P)) { twin = r; clearTimeout(saveT); updLoc(); }
+  if (tab === 'home') renderHome();
+};
 function enterEditor(after) {
   setTab('plan'); changed(); requestAnimationFrame(() => { resizePlan(); V.userMoved = false; fit(); if (after) after(); maybeTour(); });
 }
@@ -3981,9 +4045,9 @@ $('#homePage').addEventListener('click', e => {
     if ((bk.list || []).some(x => x.lid === o.lid && (x.at || 0) > (o.at || 0))) { openCloudProject(o.lid); return; }
     if (!archiveCurrent()) return;
     let pj, vers; try { pj = toProject(JSON.parse(o.data)); vers = JSON.parse(o.vers || '[]'); } catch (er) { alert('這個專案的資料損毀，無法開啟。'); return; }
-    libWrite(libRead().filter(x => x.lid !== o.lid)); useProject(pj, vers); enterEditor();
+    useProject(pj, vers); enterEditor();
   }
-  if (k === 'del') { const o = libRead().find(x => x.lid === b.dataset.lid) || (bk.list || []).find(x => x.lid === b.dataset.lid); if (!o || !confirm(`刪除「${o.name}」？${realUser() ? '這台裝置和你帳號裡的專案都會刪除，' : ''}刪除後無法復原。`)) return; libWrite(libRead().filter(x => x.lid !== o.lid)); deleteBackup(o.lid).then(renderHome); renderHome(); }
+  if (k === 'del') { const o = libRead().find(x => x.lid === b.dataset.lid) || (bk.list || []).find(x => x.lid === b.dataset.lid); if (!o || !confirm(`刪除「${o.name}」？${realUser() ? '這台裝置和你帳號裡的專案都會刪除，' : ''}刪除後無法復原。`)) return; libDel(o.lid); deleteBackup(o.lid).then(renderHome); renderHome(); }
   if (k === 'copen') openCloudProject(b.dataset.lid);
   if (k === 'login') openAcct();
   if (k === 'tour') { try { localStorage.removeItem('zhugao.tour'); } catch (er) { /* ignore */ } enterEditor(); }
@@ -4390,6 +4454,10 @@ async function handleEmailLink() {
 }
 
 /* projects saved to the account: users/{uid}/projects holds every personal project, users/{uid}/shared lists the shared ones you joined */
+// base[lid] is the edit time this device and the account last agreed on, so an edit made on another device in between is noticed
+let BASE = {}; try { BASE = JSON.parse(localStorage.getItem('zhugao.base') || '{}'); } catch (e) { /* ignore */ }
+function setBase(lid, at) { BASE[lid] = at; try { localStorage.setItem('zhugao.base', JSON.stringify(BASE)); } catch (e) { /* ignore */ } }
+const within = (p, ms = 20000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
 const bk = { list: null, shared: null, at: {}, timer: null, run: 0, err: false, big: new Set(), imgs: new Set() };
 async function fetchBackups() {
   if (!realUser()) { bk.list = null; bk.shared = null; updLoc(); return; }
@@ -4406,23 +4474,41 @@ async function backupAll(manual) {
   const entries = [];
   if (!cloud.pid && P.edited) { P.lid = P.lid || uid(); entries.push({ lid: P.lid, name: P.name, code: P.code, at: P.at || Date.now(), sheets: P.sheets.length, data: JSON.stringify(P), vers: JSON.stringify(VERS) }); }
   entries.push(...libRead());
-  bk.run++; updLoc();
+  if (!navigator.onLine) { updLoc(); return 0; }
+  bk.run++; updLoc(); const kept = [];
   try {
     for (const e of entries) {
-      if ((bk.at[e.lid] || 0) >= (e.at || 0)) continue;
+      const plan = syncPlan(e.at || 0, bk.at[e.lid], BASE[e.lid]); if (plan === 'same') { if (BASE[e.lid] !== e.at) setBase(e.lid, e.at); continue; } if (plan === 'pull') continue;
       if ((e.data || '').length + (e.vers || '').length > 950000) { if (!bk.big.has(e.lid)) flash(`「${e.name}」太大，無法存到帳號，請改用「儲存專案檔」備份`); bk.big.add(e.lid); continue; }
       bk.big.delete(e.lid);
       try {
+        // photos first: the project counts as saved only once everything it shows is in the account
+        for (const id of refImgs(toProject(JSON.parse(e.data)))) {
+          if (bk.imgs.has(id)) continue; const d = await imgData(id); if (!d) continue;
+          if (d.length >= 1040000) { flash(`「${e.name}」有一張圖片太大，只存在這台裝置`); bk.imgs.add(id); continue; }
+          await within(setDoc(doc(cloud.fs, 'users', me, 'images', id), { d })); bk.imgs.add(id);
+        }
         const row = { lid: e.lid, name: e.name, code: e.code, at: e.at || Date.now(), sheets: e.sheets || 1, data: e.data, vers: e.vers || '[]', updatedAt: Date.now() };
-        await setDoc(doc(cloud.fs, 'users', me, 'projects', e.lid), row);
-        bk.at[e.lid] = row.at; n++;
-        if (bk.list) { bk.list = bk.list.filter(x => x.lid !== e.lid); bk.list.push(row); }
-        for (const id of refImgs(toProject(JSON.parse(e.data)))) if (!bk.imgs.has(id) && IMGS[id] && IMGS[id].length < 1040000) { await setDoc(doc(cloud.fs, 'users', me, 'images', id), { d: IMGS[id] }); bk.imgs.add(id); }
+        const ref = doc(cloud.fs, 'users', me, 'projects', e.lid);
+        const other = await within(cloud.mod.runTransaction(cloud.fs, async tx => {
+          const cur = await tx.get(ref), r = cur.exists() ? cur.data() : null; let copy = null;
+          if (r && syncPlan(row.at, r.at || 0, BASE[e.lid]) === 'conflict') {
+            // both sides changed: keep the other device's version next to this one instead of replacing it
+            const lid = `${e.lid}-${(r.at || 0).toString(36)}`, d = new Date(r.at || Date.now()), name = `${r.name}（另一台裝置 ${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}）`;
+            let data = r.data; try { data = JSON.stringify({ ...JSON.parse(r.data), lid, name }); } catch (er) { /* keep as is */ }
+            copy = { ...r, lid, name, data }; tx.set(doc(cloud.fs, 'users', me, 'projects', lid), copy);
+          }
+          tx.set(ref, row); return copy;
+        }));
+        bk.at[e.lid] = row.at; setBase(e.lid, row.at); n++;
+        if (other) { kept.push(other); bk.at[other.lid] = other.at; setBase(other.lid, other.at); }
+        if (bk.list) bk.list = [...bk.list.filter(x => x.lid !== e.lid && x.lid !== other?.lid), row, ...(other ? [other] : [])];
       } catch (er) { console.error(er); failed = true; }
     }
   } finally { bk.run--; }
   bk.err = failed; bk.savedAt = Date.now(); clearTimeout(bk.retry); if (failed) bk.retry = setTimeout(() => backupAll(), 15000); updLoc(); if (n && tab === 'home') renderHome();
-  if (manual) flash(failed ? '有專案沒有存到帳號，請確認網路連線後再試一次' : n ? `已把 ${n} 個專案存到帳號` : '所有專案都已存在帳號裡');
+  if (kept.length) flash(`「${kept[0].name}」已另存一份，兩台裝置的修改都保留在首頁`);
+  else if (manual) flash(failed ? '有專案沒有存到帳號，請確認網路連線後再試一次' : n ? `已把 ${n} 個專案存到帳號` : '所有專案都已存在帳號裡');
   return n;
 }
 async function openCloudProject(lid) {
@@ -4430,8 +4516,7 @@ async function openCloudProject(lid) {
   let pj, vers; try { pj = toProject(JSON.parse(o.data)); vers = JSON.parse(o.vers || '[]'); } catch (e) { alert('帳號裡這個專案的資料損毀，無法開啟。'); return; }
   for (const id of refImgs(pj)) if (!IMGS[id]) { try { const s = await cloud.mod.getDoc(cloud.mod.doc(cloud.fs, 'users', cloud.user.uid, 'images', id)); if (s.exists()) IMGS[id] = s.data().d; } catch (e) { /* ignore */ } }
   // the account copy replaces any older copy kept on this device
-  libWrite(libRead().filter(x => x.lid !== lid));
-  saveImgs(); useProject(pj, vers); P.edited = true; P.lid = lid; P.at = o.at; enterEditor();
+  saveImgs(); pj.edited = true; pj.lid = lid; pj.at = o.at; setBase(lid, o.at); useProject(pj, vers); enterEditor();
 }
 function rememberShared() {
   if (!realUser() || !cloud.pid) return;
@@ -4447,11 +4532,14 @@ function locInfo() {
     return { k: 'shared', d, t: `共用專案・${t}`, s: d === 'ok' ? '共用已同步' : d === 'busy' ? '同步中' : '未同步' };
   }
   if (!P.edited) return { k: 'none', d: 'dev', t: '尚未修改，還沒儲存', s: '未儲存' };
+  if (twin) return { k: 'twin', d: 'off', t: '另一個分頁有較新的內容，這裡已暫停儲存', s: '暫停儲存' };
   if (!cloud.authKnown) return { k: 'wait', d: 'busy', t: '確認儲存位置…', s: '確認中' };
   if (!realUser()) return { k: 'device', d: 'dev', t: '只存在這台裝置', s: '僅此裝置' };
+  if (saveBad && !realUser()) return { k: 'full', d: 'off', t: '這台裝置存不下，請下載專案檔', s: '未儲存' };
   if (bk.big.has(P.lid)) return { k: 'big', d: 'off', t: '專案太大，只存在這台裝置', s: '僅此裝置' };
   if (!navigator.onLine) return { k: 'offline', d: 'off', t: '離線中，連線後存到帳號', s: '離線中' };
-  if (bk.run || (bk.at[P.lid] || 0) < (P.at || 0)) return { k: 'saving', d: 'busy', t: bk.err ? '無法存到帳號，重試中…' : '正在存到帳號…', s: '儲存中' };
+  if (BASE[P.lid] === P.at && (bk.at[P.lid] || 0) > P.at) return { k: 'newer', d: 'off', t: '帳號裡有較新的版本，請回首頁開啟', s: '有新版本' };
+  if (bk.run || BASE[P.lid] !== P.at) return { k: 'saving', d: 'busy', t: bk.err ? '無法存到帳號，重試中…' : '正在存到帳號…', s: '儲存中' };
   return { k: 'acct', d: 'ok', t: `已存到帳號・${ago(P.at) || '剛剛'}`, s: '已存帳號' };
 }
 function updLoc() {
@@ -4469,7 +4557,9 @@ function renderLoc() {
     rows = row(true, i.d, '雲端共用專案', `存在築稿的雲端，${n ? `${n} 位成員` : '所有成員'}即時看到同一份。你的權限是「${esc(ROLE_NAME[cloud.role] || '檢視')}」。${realUser() ? `已記在 ${who} 的帳號，換裝置登入也找得到。` : ''}`, `<button class="btn" data-loc="share">成員與權限</button>`)
       + row(true, 'dev', '這台裝置', '離線時的修改會先暫存在瀏覽器，恢復連線後自動同步。');
   } else {
-    const dev = row(P.edited, P.edited ? 'ok' : 'dev', '這台裝置的瀏覽器', P.edited ? '每次修改都會自動存在這台裝置，不需要按儲存。清除瀏覽資料或換裝置就看不到。' : '這個專案還沒有修改，開始編輯後就會自動儲存。');
+    const dev = twin ? row(false, 'off', '這台裝置的瀏覽器', '這個專案也在另一個分頁開著，而且那邊存了較新的內容。為了不互相蓋掉，這個分頁已暫停儲存。', '<button class="btn btn-primary" data-loc="twinload">載入較新的內容</button><button class="btn" data-loc="twincopy">把這裡另存成副本</button>')
+      : saveBad ? row(false, 'off', '這台裝置的瀏覽器', '瀏覽器的儲存空間不足，最近的修改沒有存下來。請先下載專案檔，再到首頁刪除不需要的專案。', '<button class="btn btn-primary" data-loc="file">下載專案檔</button>')
+      : row(P.edited, P.edited ? 'ok' : 'dev', '這台裝置的瀏覽器', P.edited ? '每次修改都會自動存在這台裝置，不需要按儲存。清除瀏覽資料或換裝置就看不到。' : '這個專案還沒有修改，開始編輯後就會自動儲存。');
     const acct = !realUser()
       ? row(false, 'dev', '你的帳號', '還沒登入。登入後專案會自動存到你的帳號，在其他手機、平板或電腦登入就能接著做。', `<button class="btn btn-primary" data-loc="login">登入並存到帳號</button>`)
       : row(i.k === 'acct', i.d, `你的帳號（${who}）`, i.k === 'acct' ? `已存到帳號，最後修改於 ${ago(P.at) || '剛剛'}。用同一個帳號登入其他裝置，在首頁「我的專案」就會看到。` : i.k === 'big' ? '這個專案超過帳號的單一專案容量（約 1 MB），通常是匯入的照片太大。請改用專案檔備份。' : i.k === 'offline' ? '目前離線，修改先存在這台裝置，恢復連線後會自動存到帳號。' : i.k === 'none' ? '開始編輯後就會自動存到帳號。' : '正在把最新的修改存到帳號。', i.k === 'acct' || i.k === 'none' ? '' : `<button class="btn" data-loc="sync">立即存到帳號</button>`);
@@ -4484,6 +4574,8 @@ $('#locDlg').addEventListener('click', async e => {
   if (e.target === $('#locDlg')) { $('#locDlg').close(); return; }
   const b = e.target.closest('[data-loc]'); if (!b) return; const k = b.dataset.loc;
   if (k === 'close') $('#locDlg').close();
+  if (k === 'twinload') { const r = twin; $('#locDlg').close(); useProject(toProject(JSON.parse(r.data)), JSON.parse(r.vers || '[]')); changed(); fit(); flash('已載入較新的內容'); }
+  if (k === 'twincopy') { $('#locDlg').close(); twin = null; commit(); P.lid = uid(); P.name += '（副本）'; changed(); flash('已另存成副本，接下來的修改都存在副本裡'); }
   if (k === 'login') { $('#locDlg').close(); openAcct('登入後，這台裝置上的專案會自動存到你的帳號，換手機或電腦也能接著做。'); }
   if (k === 'sync') { b.disabled = true; await backupAll(true); renderLoc(); }
   if (k === 'file') { $('#locDlg').close(); $('[data-exp="json"]').click(); }
@@ -4754,10 +4846,10 @@ addEventListener('unhandledrejection', e => { const r = e.reason; reportError('p
 /* ============ boot ============ */
 for (const g of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(g, e => e.preventDefault(), { passive: false });
 document.addEventListener('touchmove', e => { if (e.touches.length > 1 || (e.scale && e.scale !== 1)) e.preventDefault(); }, { passive: false });
-load(); loadImgs(); buildRail(); buildLib(); renderRoomChips();
+await openDevice(); load(); loadImgs(); buildRail(); buildLib(); renderRoomChips();
 { let pn = '1'; try { pn = localStorage.getItem('zhugao.panel') ?? '1'; } catch (e) { /* ignore */ } if (pn === '0') $('#work').classList.add('no-insp'), $$('[data-panel]').forEach(b => b.setAttribute('aria-pressed', 'false')); }
 new ResizeObserver(resizePlan).observe($('#canvasBox'));
 setTool('select'); changed(); updCount();
-{ const qs = new URLSearchParams(location.search), qp = qs.get('p'); updAccount(); fbInit().then(() => cloud.authReady).then(async u => { if (!u) return; flushErr(); await handleEmailLink(); fetchBackups(); }).catch(e => { console.error(e); cloud.authKnown = true; updLoc(); }); if (qp && qp.length >= 20) { $('#cloudOv').hidden = false; connect(qp, qs.get('i')).catch(() => { $('#cloudOv').innerHTML = `<div><b>無法載入雲端元件</b><span>請確認網路連線後重新整理頁面。</span><a class="btn" href="${location.pathname}">回到我的專案</a></div>`; }); } else setTab('home'); }
+{ const qs = new URLSearchParams(location.search), qp = qs.get('p'); updAccount(); fbInit().then(() => cloud.authReady).then(async u => { if (!u) return; flushErr(); await handleEmailLink(); await fetchBackups(); if (!cloud.pid) backupAll(); }).catch(e => { console.error(e); cloud.authKnown = true; updLoc(); }); if (qp && qp.length >= 20) { $('#cloudOv').hidden = false; connect(qp, qs.get('i')).catch(() => { $('#cloudOv').innerHTML = `<div><b>無法載入雲端元件</b><span>請確認網路連線後重新整理頁面。</span><a class="btn" href="${location.pathname}">回到我的專案</a></div>`; }); } else setTab('home'); }
 requestAnimationFrame(() => { resizePlan(); fit(); });
 document.fonts?.ready.then(draw);
